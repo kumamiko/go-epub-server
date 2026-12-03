@@ -13,6 +13,13 @@
    └─ localStorage   排版设置（只存本机，不跨设备；可导出/导入 JSON）
 ```
 
+## 效果图
+
+### chrome下打开
+
+主页|阅读页|设置页
+-|-|-
+![主页](./screenshot/go-epub-home.jpg)|![阅读页](./screenshot/go-epub-readpage.jpg)|![设置页](./screenshot/go-epub-settings.jpg)
 
 ## 功能
 
