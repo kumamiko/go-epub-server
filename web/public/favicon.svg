@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="go-epub">
+  <rect width="32" height="32" rx="8" fill="#1b1a17"/>
+  <!-- 与顶部导航左侧标识同一个图形：深色圆角块 + lucide book-open。
+       但比例按 favicon 的尺寸做了微调 —— 顶栏是 32 块里放 16px 图标（1:1 还原），
+       直接照搬到 16px 的标签页会糊成一团灰块：书形只剩 6.7px、线宽 0.67px。
+       所以这里放到 20/32、线宽 2.4（≈1.5px），16px 下仍能看出一本打开的书。 -->
+  <g
+    transform="translate(6 6) scale(0.833333)"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  >
+    <path d="M12 5v16m8.001-2A2 2 0 0 0 22 17V5a2 2 0 0 0-1.999-2L16 3.002A5 5 0 0 0 12 5a5 5 0 0 0-4-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 1.999 2H8a5 5 0 0 1 4 2a5 5 0 0 1 4-2z"/>
+  </g>
+</svg>
