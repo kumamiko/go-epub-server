@@ -26,7 +26,7 @@
 书架按 `/` 或 `Ctrl+K` 搜索。分页时用滚轮、左右键或左右滑动翻页，`Shift + ← / →` 切章，`B` 添加书签。点击插图后可用滚轮缩放。
 
 <details>
-<summary>从源码构建与发布</summary>
+<summary>本地构建与支持的平台</summary>
 
 使用 Go 1.26 和 Node.js 24，在项目根目录执行以下命令。
 
@@ -34,8 +34,6 @@
 (cd web && npm ci && npm run build)
 go build -trimpath .
 ```
-
-[发布工作流](.github/workflows/release.yml) 仅在推送 Git 标签时运行。测试和全部目标构建通过后，自动将压缩包及 `SHA256SUMS.txt` 上传到对应的 GitHub Release。
 
 | 平台 | 架构 |
 | --- | --- |
