@@ -1,17 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { useToast } from '@nuxt/ui/composables/useToast'
-import {
-  api,
-  formatDate,
-  type BookDetail,
-  type Bookmark,
-  type ChapterContent,
-  type TocItem,
-} from '../lib/api'
+import { shallowRef, computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { useToast } from '../lib/toast'
+import { api, formatDate, type BookDetail, type Bookmark, type ChapterContent, type TocItem } from '../lib/api'
+import { planTitle } from '../lib/headings'
+import { onBookClick, prepareFonts, styleBook } from '../lib/original'
 import { settings } from '../lib/settings'
 import { fontOf, readerVars, themeOf } from '../lib/theme'
+import { measureColumns, pageAt, pageFraction, readingPoint, wheelGesture } from '../lib/pages'
+import ImageViewer from '../components/ImageViewer.vue'
 import TypographyPanel from '../components/TypographyPanel.vue'
 import Segmented from '../components/Segmented.vue'
 import AppButton from '../components/AppButton.vue'
@@ -22,8 +19,8 @@ const toast = useToast()
 
 const bookId = Number(route.params.id)
 
-const detail = ref<BookDetail | null>(null)
-const chapter = ref<ChapterContent | null>(null)
+const detail = shallowRef<BookDetail | null>(null)
+const chapter = shallowRef<ChapterContent | null>(null)
 const index = ref(0)
 const fatal = ref('')
 const chapterError = ref('')
@@ -31,14 +28,13 @@ const loadingChapter = ref(false)
 const booting = ref(true)
 const sidebarOpen = ref(window.innerWidth >= 1180)
 const tab = ref<'toc' | 'bookmarks'>('toc')
-// 本次跳转使用的目录锚点（决定取哪一段的标题）
+// 目录锚点只用于跳转和工具栏，不改变正文顺序。
 const sectionAnchor = ref('')
 const settingsOpen = ref(false)
 const bookmarks = ref<Bookmark[]>([])
 const scroller = ref<HTMLElement | null>(null)
 const bodyEl = ref<HTMLElement | null>(null)
 const scrollFrac = ref(0)
-const atTop = ref(true)
 const isFullscreen = ref(false)
 
 const theme = computed(() => themeOf(settings.theme))
@@ -148,9 +144,10 @@ function toggleToc(id: number) {
 }
 
 // 读到折叠分支里的章节时，把祖先链展开，否则高亮项根本不在 DOM 里
+const tocIndex = computed(() => new Map(tocAll.value.map((n) => [n.id, n])))
 function revealTocAncestors(id: number) {
   if (id < 0) return
-  const byId = new Map(tocAll.value.map((n) => [n.id, n]))
+  const byId = tocIndex.value
   let parent = byId.get(id)?.parent ?? -1
   let next: Set<number> | null = null
   for (let guard = 0; parent >= 0 && guard < 16; guard++) {
@@ -163,81 +160,73 @@ function revealTocAncestors(id: number) {
   if (next) collapsed.value = next
 }
 
-// 章节标题的取用策略：
-// 1) 若正文前几段里有标题块（h1~h4、短文本），优先用它 —— 比目录标签更贴近正文
-// 2) 显示自绘标题时，把该标题块从正文中摘掉，避免同一标题出现两次
-// 3) 关闭「正文显示章节标题」时保留正文里的标题块，此时它是唯一标题
-const normTitle = (s: string) => s.replace(/[\s\u3000·:：.、,，!！?？]/g, '').toLowerCase()
-
-// 从目录锚点跳转时，标题要取该锚点所在小节的标题，而不是整个文件的第一个标题
-const headingInfo = computed(() => {
-  const list = chapter.value?.blocks || []
-  if (!list.length) return null
-  const bookTitle = normTitle(detail.value?.title || '')
-
-  const anchor = sectionAnchor.value
-  const anchorIdx = anchor ? list.findIndex((b) => b.a === anchor) : -1
-  const start = anchorIdx >= 0 ? anchorIdx : 0
-  const end = Math.min(list.length, start + (anchorIdx >= 0 ? 4 : 3))
-
-  const chapterTitle = normTitle(chapter.value?.title || '')
-
-  for (let i = start; i < end; i++) {
-    const b = list[i]
-    const text = b.x.replace(/\s+/g, ' ').trim()
-    if (!text || text.length > 120) continue
-    const n = normTitle(text)
-    // 与书名相同的标题多为装饰性页眉，跳过继续找
-    if (bookTitle && n === bookTitle) continue
-    if (['h1', 'h2', 'h3', 'h4'].includes(b.t)) return { index: i, text }
-    // 少数 EPUB 用 <p class="title"> 充当标题：仅在文字与目录标题吻合时认定为标题
-    if (b.t === 'p' && chapterTitle && (n === chapterTitle || (n.length >= 4 && chapterTitle.includes(n)))) {
-      return { index: i, text }
-    }
-  }
-  return null
+// ------------------------------- 标题、目录筛选
+const tocQuery = ref('')
+const visibleRows = computed(() => {
+  const q = tocQuery.value.trim().toLowerCase()
+  return q
+    ? tocAll.value.filter((n) => n.title.toLowerCase().includes(q)).map((n) => ({ ...n, open: true }))
+    : tocRows.value
 })
-
-const displayTitle = computed(
-  () => headingInfo.value?.text || chapter.value?.title || `第 ${index.value + 1} 节`,
+const titlePlan = computed(() =>
+  planTitle(
+    chapter.value?.blocks ?? [],
+    chapter.value?.generated ? '' : chapter.value?.title || '',
+    detail.value?.title || '',
+    settings.chapterTitle,
+    tocAll.value.filter((row) => row.chapter === index.value),
+  ),
 )
-
-const blocks = computed(() => {
-  const list = chapter.value?.blocks || []
-  if (!chapter.value || !settings.chapterTitle) return list
-  const h = headingInfo.value
-  if (!h) return list
-  const target = normTitle(h.text)
-  const out: typeof list = []
-  let carry = ''
-  for (let i = 0; i < list.length; i++) {
-    const b = list[i]
-    const isTitle = i === h.index
-    // 紧随其后、文字相同的块（少数 EPUB 会重复一次）一并去掉
-    const isDup = i > h.index && i <= h.index + 2 && normTitle(b.x) === target
-    if (isTitle || isDup) {
-      if (b.a && !carry) carry = b.a // 锚点顺延给下一块，保证目录跳转仍能定位
-      continue
-    }
-    out.push(carry ? { ...b, a: carry } : b)
-    carry = ''
-  }
-  return out
+const displayTitle = computed(() => {
+  const section =
+    sectionAnchor.value && tocAll.value.find((n) => n.chapter === index.value && n.anchor === sectionAnchor.value)
+  return (
+    (section && section.title) || titlePlan.value.heading || chapter.value?.title || `第 ${index.value + 1} 节`
+  )
 })
 
-// ---------------------------------------------------------------- 数据加载
+const original = ref(false)
+const frame = shallowRef<HTMLIFrameElement | null>(null)
+const staged = shallowRef<{ seq: number; content: ChapterContent } | null>(null)
+const layers = computed(() => {
+  const current = chapter.value?.original ? [{ seq: renderKey.value, content: chapter.value }] : []
+  return staged.value ? [...current, staged.value] : current
+})
+const renderKey = ref(0)
+const ready = ref(false)
+const lightbox = ref('')
+const footnoteReturn = ref<{ idx: number; offset: number } | null>(null)
+const modeKey = `go-epub:layout:${bookId}`
+try {
+  original.value = localStorage.getItem(modeKey) === 'original'
+} catch {
+  /* private mode */
+}
+const steps = [
+  { label: '简洁', value: 'plain' },
+  { label: '原书', value: 'original' },
+]
+let desired: { idx: number; anchor?: string; offset: number } = { idx: 0, offset: 0 }
+let activeRequest: AbortController | undefined
+let ticket = 0
+let disposed = false
+let position: number | null = null
+let restoreAnchor = ''
+let observer: ResizeObserver | undefined
+let raf = 0
+let frameEvents: AbortController | undefined
 
 async function boot() {
-  booting.value = true
   try {
-    detail.value = await api.getBook(bookId)
-    if (!detail.value.available) {
-      fatal.value = `EPUB 文件已不存在：${detail.value.path}`
+    const b = await api.getBook(bookId)
+    if (disposed) return
+    detail.value = b
+    if (!b.available) {
+      fatal.value = `找不到 EPUB 文件：${b.path}`
       return
     }
-    const start = Math.min(Math.max(detail.value.chapter, 0), detail.value.chapterCount - 1)
-    await goTo(start, undefined, detail.value.openedAt ? detail.value.offset : 0)
-    loadBookmarks()
+    await goTo(Math.min(Math.max(b.chapter, 0), b.chapterCount - 1), undefined, b.openedAt ? b.offset : 0)
+    if (!disposed) loadBookmarks()
   } catch (e) {
     fatal.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -245,160 +234,462 @@ async function boot() {
   }
 }
 
-async function goTo(idx: number, anchor?: string, offset?: number) {
-  if (!detail.value) return
-  if (idx < 0 || idx >= detail.value.chapterCount) return
-  loadingChapter.value = true
+function clearListeners() {
+  observer?.disconnect()
+  frameEvents?.abort()
+  cancelAnimationFrame(layoutRaf)
+  layoutRaf = 0
+  cancelAnimationFrame(raf)
+  raf = 0
+}
+
+async function goTo(idx: number, anchor?: string, offset = 0) {
+  if (!detail.value || idx < 0 || idx >= detail.value.chapterCount || disposed) return
+  const seq = ++ticket
+  activeRequest?.abort()
+  staged.value = null
+  activeRequest = new AbortController()
+  desired = { idx, anchor, offset }
   chapterError.value = ''
-  sectionAnchor.value = anchor || ''
+  loadingChapter.value = true
+  if (window.innerWidth < 1024) sidebarOpen.value = false
+  settingsOpen.value = false
   try {
-    const c = await api.chapter(detail.value.id, idx)
-    chapter.value = c
-    index.value = idx
-    await nextTick()
-    // 首次进入时正文区还停在「正在载入」，DOM 里没有内容，此时量的高度是 0，
-    // scrollTop 根本设不进去 —— 必须先把 booting 关掉再等一帧
-    if (booting.value) {
-      booting.value = false
-      await nextTick()
-    }
-    const el = scroller.value
-    if (el) {
-      if (anchor) {
-        restoreTarget = null
-        const target = el.querySelector<HTMLElement>(`[data-a="${cssEscape(anchor)}"]`)
-        el.scrollTop = target ? target.offsetTop - 96 : 0
-      } else if (offset !== undefined && offset > 0) {
-        restoreTarget = offset
-        applyRestore()
-      } else {
-        restoreTarget = null
-        el.scrollTop = 0
-      }
-      syncScroll()
-    }
-    setTimeout(() => scrollActiveIntoView(), 60)
+    const c = await api.chapter(bookId, idx, original.value, activeRequest.signal)
+    if (seq !== ticket || disposed) return
+    if (c.original) staged.value = { seq, content: c }
+    else await commitChapter(seq, c, null)
   } catch (e) {
+    if (seq !== ticket || disposed) return
     chapterError.value = e instanceof Error ? e.message : String(e)
+    clearListeners()
+    ready.value = false
     chapter.value = null
-  } finally {
+    frame.value = null
     loadingChapter.value = false
   }
 }
 
-// restoreTarget 记录「这次打开要回到本章的哪个比例」。
-// 图片懒加载会不断改变正文高度，位置设一次之后还会漂，需要跟着重新对齐。
-let restoreTarget: number | null = null
-
-// applyRestore 按当前可滚动高度把位置落到目标比例
-function applyRestore() {
-  const el = scroller.value
-  if (restoreTarget === null || !el) return
-  const max = el.scrollHeight - el.clientHeight
-  if (max <= 0) return
-  const top = Math.round(restoreTarget * max)
-  if (Math.abs(el.scrollTop - top) < 2) return
-  el.scrollTop = top
-}
-
-function cssEscape(s: string) {
-  return s.replace(/["\\]/g, '\\$&')
-}
-
-async function loadBookmarks() {
+function setMode(mode: string | number) {
+  const value = mode === 'original'
+  if (value === original.value || !detail.value) return
+  syncScroll()
+  const el = surface()
+  const fits = fitsViewport(el)
+  const dest =
+    ready.value && !loadingChapter.value
+      ? { idx: index.value, offset: fits ? 0 : scrollFrac.value, anchor: restoreAnchor || undefined }
+      : desired
+  original.value = value
   try {
-    const { bookmarks: list } = await api.listBookmarks(bookId)
-    bookmarks.value = list
+    localStorage.setItem(modeKey, value ? 'original' : 'plain')
   } catch {
-    /* 忽略 */
+    /* private mode */
+  }
+  goTo(dest.idx, dest.anchor, dest.offset)
+}
+function openSection(i: number, anchor?: string, following = false, offset = 0) {
+  if (!following) footnoteReturn.value = null
+  tocClickId.value = -1
+  if (ready.value && index.value === i && !loadingChapter.value) {
+    sectionAnchor.value = anchor || ''
+    desired = { idx: i, anchor, offset }
+    position = offset
+    restoreAnchor = anchor || ''
+    if (window.innerWidth < 1024) sidebarOpen.value = false
+    applyRestore()
+    syncScroll()
+    return
+  }
+  goTo(i, anchor, offset)
+}
+function followLink(i: number, anchor: string) {
+  syncScroll()
+  footnoteReturn.value = { idx: index.value, offset: scrollFrac.value }
+  openSection(i, anchor, true)
+}
+function returnFromNote() {
+  const back = footnoteReturn.value
+  footnoteReturn.value = null
+  if (back) openSection(back.idx, undefined, false, back.offset)
+}
+// 同时只保留可读的一章和正在排版的一章。新 iframe 不参与交互，排好后直接换层。
+async function commitChapter(seq: number, content: ChapterContent, node: HTMLIFrameElement | null) {
+  if (seq !== ticket || disposed) return
+  clearListeners()
+  ready.value = false
+  columns = null
+  sectionAnchor.value = desired.anchor || ''
+  index.value = desired.idx
+  chapter.value = content
+  frame.value = node
+  renderKey.value = seq
+  staged.value = null
+  booting.value = false
+  await nextTick()
+  if (disposed || seq !== ticket) return
+
+  const doc = node?.contentDocument
+  if (doc) {
+    styleBook(doc, settings)
+    frameEvents = new AbortController()
+    const { signal } = frameEvents
+    doc.addEventListener('click', (ev) => onBookClick(ev, followLink, (url) => (lightbox.value = url)), { signal })
+    doc.addEventListener('keydown', onKey, { signal })
+    doc.addEventListener('scroll', onScroll, { passive: true, signal })
+    doc.body.addEventListener('scroll', onScroll, { passive: true, signal })
+    doc.addEventListener('wheel', onWheel, { passive: false, signal })
+    doc.addEventListener('touchstart', touchStart, { passive: true, signal })
+    doc.addEventListener('touchend', touchEnd, { passive: true, signal })
+    doc.addEventListener('pointerdown', cancelRestore, { passive: true, signal })
+    doc.addEventListener('load', queueLayout, { capture: true, signal })
+    doc.addEventListener('toggle', queueLayout, { capture: true, signal })
+    doc.addEventListener('error', queueLayout, { capture: true, signal })
+    doc.fonts.addEventListener('loadingdone', queueLayout, { signal })
+  }
+  ready.value = true
+  loadingChapter.value = false
+  position = desired.offset
+  restoreAnchor = desired.anchor || ''
+  observer = new ResizeObserver(() => {
+    if (doc) styleBook(doc, settings)
+    realign()
+  })
+  for (const el of [node, doc?.body, bodyEl.value, scroller.value]) {
+    if (el) observer.observe(el)
+  }
+  realign()
+  scrollActiveIntoView()
+}
+
+async function onFrameLoad(e: Event, seq: number) {
+  const node = e.target as HTMLIFrameElement
+  const doc = node.contentDocument
+  const pending = staged.value
+  if (
+    disposed ||
+    !pending ||
+    seq !== pending.seq ||
+    seq !== ticket ||
+    !doc?.body ||
+    !doc.head.querySelector('meta[http-equiv]')
+  )
+    return
+  try {
+    prepareFonts(doc)
+    styleBook(doc, settings)
+    // 先触发布局才会开始加载实际使用的字体。慢字体不能一直挡住正文。
+    void doc.body.offsetWidth
+    // 只等待首屏附近的少量插图，图册其余部分继续懒加载。
+    const assets: Promise<unknown>[] = [doc.fonts.ready]
+    for (let i = 0; i < Math.min(3, doc.images.length); i++) {
+      const image = doc.images[i]
+      const bounds = image.getBoundingClientRect()
+      if (
+        bounds.left >= node.clientWidth ||
+        bounds.top >= node.clientHeight ||
+        bounds.right < 0 ||
+        bounds.bottom < 0
+      )
+        continue
+      if (!image.complete) image.loading = 'eager'
+      assets.push(image.decode())
+    }
+    let timeout = 0
+    await Promise.race([
+      Promise.allSettled(assets),
+      new Promise((resolve) => {
+        timeout = window.setTimeout(resolve, 450)
+      }),
+    ])
+    clearTimeout(timeout)
+    if (staged.value !== pending || !node.isConnected) return
+    await commitChapter(seq, pending.content, node)
+  } catch {
+    if (disposed || seq !== ticket) return
+    clearListeners()
+    staged.value = null
+    chapter.value = null
+    frame.value = null
+    ready.value = false
+    chapterError.value = '无法显示原书排版，请切换简洁模式。'
+    loadingChapter.value = false
   }
 }
 
-// ---------------------------------------------------------------- 进度
-
+// ------------------------------- 位置还原、进度
+const flow = ref<HTMLElement | null>(null)
+const pageNo = ref(0)
+const pageCount = ref(1)
+let columns: ReturnType<typeof measureColumns> | null = null
+let layoutRaf = 0
+function surface(paged = settings.paged) {
+  const doc = frame.value?.contentDocument
+  return (paged ? doc?.body || flow.value : doc?.scrollingElement || scroller.value) as HTMLElement | null
+}
+function fitsViewport(el: HTMLElement | null) {
+  return el && el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1
+}
+function horizontal(el: HTMLElement) {
+  return !!frame.value && el.scrollWidth > el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1
+}
+function cancelRestore() {
+  position = null
+  restoreAnchor = ''
+}
+function blockAtAnchor(el: HTMLElement, anchor: string) {
+  const matched = el.querySelector<HTMLElement>(`[data-a="${CSS.escape(anchor)}"]`)
+  if (matched) return matched
+  const i = chapter.value?.blocks.findIndex((b) => b.aliases?.includes(anchor)) ?? -1
+  return i < 0 ? null : el.querySelector('.reader-body')?.children.item(i)
+}
+function applyRestore(mark?: Range | null) {
+  const el = surface()
+  if (!ready.value || !el) return
+  const doc = frame.value?.contentDocument
+  const target =
+    mark && el.contains(mark.startContainer)
+      ? mark
+      : !restoreAnchor
+        ? null
+        : doc
+          ? doc.getElementById(restoreAnchor) || doc.getElementsByName(restoreAnchor)[0]
+          : blockAtAnchor(el, restoreAnchor)
+  if (columns) {
+    const page = target ? columns.locate(target) : pageAt(position ?? scrollFrac.value, columns.count)
+    pageNo.value = columns.write(page)
+    return
+  }
+  const h = horizontal(el)
+  if (target) {
+    if (h) {
+      const r = target.getBoundingClientRect()
+      el.scrollLeft += r.right - el.clientWidth + 22
+    } else el.scrollTop += target.getBoundingClientRect().top - (doc ? 0 : el.getBoundingClientRect().top) - 22
+    return
+  }
+  if (position === null) return
+  const max = h ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight
+  const v = Math.round(position * Math.max(0, max))
+  if (h) {
+    el.scrollLeft = -v
+    if (v && !el.scrollLeft) el.scrollLeft = v
+  } else el.scrollTop = v
+}
 function syncScroll() {
-  const el = scroller.value
-  if (!el) return
-  const max = el.scrollHeight - el.clientHeight
-  if (max <= 1) {
-    // 整章内容不足一屏（末章、后记、版权页常见）：没有滚动空间可表达进度，
-    // 但内容既然全在眼前，就等同于读到了章末
-    scrollFrac.value = 1
-  } else if (el.scrollTop >= max - 2) {
-    // 距底部 2px 内直接算到底：亚像素、移动端地址栏收缩都会差这么一点
-    scrollFrac.value = 1
-  } else {
-    scrollFrac.value = Math.min(1, Math.max(0, el.scrollTop / max))
+  const el = surface()
+  if (!ready.value || !el) return
+  if (columns) {
+    pageNo.value = columns.read()
+    scrollFrac.value = pageFraction(pageNo.value, columns.count)
+    return
   }
-  atTop.value = el.scrollTop < 12
+  const h = horizontal(el)
+  const max = h ? el.scrollWidth - el.clientWidth : el.scrollHeight - el.clientHeight
+  const pos = h ? Math.abs(el.scrollLeft) : el.scrollTop
+  scrollFrac.value = max <= 1 || pos >= max - 2 ? 1 : Math.min(1, Math.max(0, pos / max))
 }
 
-// 只用于「返回书架」与「路由离开」之间的去重，避免同一位置连发两次请求
-let lastSave = 0
+function realign(mark?: Range | null) {
+  const el = surface()
+  if (!ready.value || !el) return
+  columns = settings.paged ? measureColumns(el) : null
+  pageCount.value = columns?.count ?? 1
+  applyRestore(mark)
+  syncScroll()
+}
 
+function queueLayout() {
+  if (layoutRaf) return
+  layoutRaf = requestAnimationFrame(() => {
+    layoutRaf = 0
+    realign()
+  })
+}
+watch([cssVars, () => settings.paged, () => settings.chapterTitle], () => {
+  if (!ready.value) return
+  const current = surface(!!columns)
+  const seq = renderKey.value
+  const mark = current && !restoreAnchor ? readingPoint(current) : null
+  if (!restoreAnchor) position = fitsViewport(current) ? 0 : scrollFrac.value
+  const doc = frame.value?.contentDocument
+  if (doc) styleBook(doc, settings)
+  nextTick(() => {
+    if (seq !== renderKey.value || disposed) return
+    realign(mark)
+    if (mark) position = scrollFrac.value
+  })
+})
+function onScroll() {
+  if (!raf)
+    raf = requestAnimationFrame(() => {
+      raf = 0
+      syncScroll()
+    })
+}
+function jumpPage(page: number) {
+  if (!ready.value || !columns || loadingChapter.value) return
+  cancelRestore()
+  pageNo.value = columns.write(page)
+  scrollFrac.value = pageFraction(pageNo.value, columns.count)
+}
+function turn(step: number) {
+  if (!columns || !ready.value || loadingChapter.value) return
+  const dest = pageNo.value + step
+  if (dest < 0) {
+    if (index.value > 0) openSection(index.value - 1, undefined, false, 1)
+  } else if (dest >= pageCount.value) next()
+  else jumpPage(dest)
+}
+
+const wheelStep = wheelGesture()
+function onWheel(e: WheelEvent) {
+  if (e.ctrlKey || e.metaKey || e.defaultPrevented || lightbox.value || settingsOpen.value) return
+  if (!settings.paged) {
+    cancelRestore()
+    const el = surface()
+    // 鼠标停在原书两侧的留白时，滚轮也能滚动正文。
+    if (el && frame.value && e.currentTarget !== el.ownerDocument && !horizontal(el)) {
+      e.preventDefault()
+      el.scrollTop += e.deltaY * (e.deltaMode === 1 ? 30 : e.deltaMode === 2 ? el.clientHeight : 1)
+    }
+    return
+  }
+  e.preventDefault()
+  const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX
+  const distance = delta * (e.deltaMode === 1 ? 36 : e.deltaMode === 2 ? 100 : 1)
+  const step = wheelStep(distance, performance.now())
+  if (step) turn(step)
+}
+let swipe: { x: number; y: number } | null = null
+function touchStart(e: TouchEvent) {
+  swipe = settings.paged && e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null
+  if (!settings.paged) cancelRestore()
+}
+function touchEnd(e: TouchEvent) {
+  const origin = swipe
+  swipe = null
+  if (
+    !origin ||
+    !settings.paged ||
+    lightbox.value ||
+    settingsOpen.value ||
+    e.touches.length ||
+    !e.changedTouches.length ||
+    (window.visualViewport?.scale ?? 1) > 1
+  )
+    return
+  const dx = e.changedTouches[0].clientX - origin.x
+  const dy = e.changedTouches[0].clientY - origin.y
+  if (
+    Math.abs(dx) >= 48 &&
+    Math.abs(dx) > Math.abs(dy) * 1.5 &&
+    surface()?.ownerDocument.getSelection()?.isCollapsed !== false
+  )
+    turn(dx < 0 ? 1 : -1)
+}
 function currentPayload() {
-  // percent 直接取 overall，保证"界面显示的"和"存进库的"始终是同一个数
   return {
     chapter: index.value,
     offset: scrollFrac.value,
     percent: overall.value,
-    title: displayTitle.value || chapter.value?.title || '',
+    title: displayTitle.value,
     finished: overall.value >= 1,
   }
 }
-
-function saveProgress() {
-  if (!detail.value) return
-  lastSave = Date.now()
-  const p = currentPayload()
-  api.saveProgress(detail.value.id, p).catch(() => {})
-  if (detail.value.percent !== p.percent) detail.value.percent = p.percent
-}
-
-
-
-function onScroll() {
-  // 滚动事件也可能由程序设置 scrollTop 触发，只有位置偏离目标才算用户真的滚走了
-  if (restoreTarget !== null) {
-    const el = scroller.value
-    const max = el ? el.scrollHeight - el.clientHeight : 0
-    const target = max > 0 ? restoreTarget * max : 0
-    if (!el || Math.abs(el.scrollTop - target) >= 4) restoreTarget = null
-  }
-  // 只更新界面，不写库：进度统一在离开阅读器时保存一次
+let saved = ''
+let saving: Promise<void> | undefined
+async function saveProgress(leaving = false) {
+  if (!detail.value || !chapter.value || !ready.value || fatal.value || chapterError.value) return saving
   syncScroll()
+  const p = currentPayload()
+  const key = JSON.stringify(p)
+  if (saved === key) return saving
+  saved = key
+  if (leaving && navigator.sendBeacon) {
+    const payload = new Blob([key], { type: 'application/json' })
+    if (navigator.sendBeacon(`/api/books/${bookId}/progress`, payload)) return
+  }
+  // 串行写入，旧进度不会晚于新进度返回。
+  saving = (saving || Promise.resolve()).then(async () => {
+    try {
+      await api.saveProgress(bookId, p)
+    } catch {
+      if (saved === key) saved = ''
+      toast.add({ title: '未能同步阅读位置', description: '请检查服务连接。', color: 'error' })
+    }
+  })
+  return saving
+}
+function onHide() {
+  if (document.hidden) saveProgress(true)
+}
+function onPageHide() {
+  saveProgress(true)
 }
 
-// ---------------------------------------------------------------- 书签
-
-function visibleSnippet(): string {
-  const el = scroller.value
-  if (!el) return (chapter.value?.blocks[0]?.x || '').slice(0, 90)
-  const nodes = el.querySelectorAll<HTMLElement>('.reader-body .blk')
-  const line = el.getBoundingClientRect().top + 96
-  for (const n of Array.from(nodes)) {
-    if (n.getBoundingClientRect().bottom > line) {
-      return (n.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 90)
+async function loadBookmarks() {
+  try {
+    bookmarks.value = (await api.listBookmarks(bookId)).bookmarks
+  } catch {
+    toast.add({ title: '书签读取失败', color: 'error' })
+  }
+}
+function visibleSnippet() {
+  const doc = frame.value?.contentDocument
+  const el = surface()
+  if (!el) return ''
+  if (columns) {
+    const point = readingPoint(el)
+    if (!point) return ''
+    const node = point.startContainer
+    const text =
+      node.textContent?.slice(point.startOffset < 48 ? 0 : point.startOffset) ||
+      node.parentElement?.textContent ||
+      ''
+    return text.replace(/\s+/g, ' ').trim().slice(0, 90)
+  }
+  const nodes = el.querySelectorAll<HTMLElement>(
+    doc ? 'p,h1,h2,h3,h4,li,figcaption,blockquote,tr' : '.reader-body .blk',
+  )
+  const line = (doc ? 0 : el.getBoundingClientRect().top) + 34
+  let lo = 0,
+    hi = nodes.length - 1
+  if (!doc) {
+    while (lo < hi) {
+      const middle = (lo + hi) >>> 1
+      if (nodes[middle].getBoundingClientRect().bottom > line) hi = middle
+      else lo = middle + 1
     }
+  }
+  for (let i = lo; i < nodes.length; i++) {
+    const n = nodes[i]
+    if (n.getBoundingClientRect().bottom > line && n.textContent?.trim())
+      return n.textContent.replace(/\s+/g, ' ').trim().slice(0, 90)
   }
   return ''
 }
 
 async function addBookmark() {
-  if (!chapter.value || !detail.value) return
+  if (!chapter.value || !detail.value || !ready.value) return
+  syncScroll()
   const p = currentPayload()
   try {
     const bm = await api.addBookmark(bookId, {
       chapter: index.value,
       offset: p.offset,
       percent: p.percent,
-      title: chapter.value.title,
+      title: displayTitle.value,
       snippet: visibleSnippet(),
     })
     bookmarks.value = [...bookmarks.value, bm].sort((a, b) => a.chapter - b.chapter || a.offset - b.offset)
     tab.value = 'bookmarks'
     sidebarOpen.value = true
-    toast.add({ title: '已添加书签', description: `${Math.round(p.percent * 100)}% · ${chapter.value.title}`, icon: 'i-lucide-bookmark' })
+    toast.add({
+      title: '已添加书签',
+      description: `${Math.round(p.percent * 100)}% · ${bm.title}`,
+      icon: 'i-lucide-bookmark',
+    })
   } catch (e) {
     toast.add({ title: '添加书签失败', description: String(e), color: 'error' })
   }
@@ -414,7 +705,7 @@ async function removeBookmark(bm: Bookmark) {
 }
 
 function gotoBookmark(bm: Bookmark) {
-  goTo(bm.chapter, undefined, bm.offset)
+  openSection(bm.chapter, undefined, false, bm.offset)
 }
 
 // ---------------------------------------------------------------- 图片
@@ -422,10 +713,8 @@ function gotoBookmark(bm: Bookmark) {
 // 图片走资源接口按需取，正文 JSON 里只放压缩包内路径
 function assetUrl(src?: string): string {
   if (!src) return ''
-  return `/api/books/${bookId}/asset?path=${encodeURIComponent(src)}`
+  return `/api/books/${bookId}/asset?v=${detail.value?.revision || detail.value?.mtime}&path=${encodeURIComponent(src)}`
 }
-
-const lightbox = ref('')
 
 function openImage(src?: string) {
   const url = assetUrl(src)
@@ -460,81 +749,96 @@ function onFullscreenChange() {
 }
 
 function onKey(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+  if (e.key === 'Escape') {
+    if (lightbox.value) closeImage()
+    else if (settingsOpen.value) settingsOpen.value = false
+    else if (sidebarOpen.value) sidebarOpen.value = false
+    return
+  }
   const target = e.target as HTMLElement
-  if (target && /input|textarea|select/i.test(target.tagName)) return
-  switch (e.key) {
-    case 'ArrowLeft':
-    case 'PageUp':
-      if (e.key === 'ArrowLeft') { e.preventDefault(); prev() }
-      break
-    case 'ArrowRight':
-    case 'PageDown':
-      if (e.key === 'ArrowRight') { e.preventDefault(); next() }
-      break
-    case 'b':
-      addBookmark()
-      break
-    case 'Escape':
-      if (lightbox.value) {
-        closeImage()
-        break
-      }
-      settingsOpen.value = false
-      break
+  if (
+    lightbox.value ||
+    settingsOpen.value ||
+    target?.isContentEditable ||
+    /input|textarea|select/i.test(target?.tagName)
+  )
+    return
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault()
+    if (settings.paged && !e.shiftKey) turn(e.key === 'ArrowLeft' ? -1 : 1)
+    else if (e.key === 'ArrowLeft') prev()
+    else next()
+    return
+  }
+  if (e.key.toLowerCase() === 'b' && !e.repeat) {
+    e.preventDefault()
+    addBookmark()
+  }
+  if (
+    ['PageDown', 'PageUp', 'Home', 'End', ' ', 'ArrowUp', 'ArrowDown'].includes(e.key) &&
+    !(e.key === ' ' && /button/i.test(target?.tagName))
+  ) {
+    if (settings.paged) {
+      e.preventDefault()
+      if (e.key === 'Home') jumpPage(0)
+      else if (e.key === 'End') jumpPage(pageCount.value - 1)
+      else turn(e.key.endsWith('Up') || (e.key === ' ' && e.shiftKey) ? -1 : 1)
+      return
+    }
+    cancelRestore()
+    const el = surface()
+    if (!el || horizontal(el)) return
+    e.preventDefault()
+    if (e.key === 'Home') el.scrollTop = 0
+    else if (e.key === 'End') el.scrollTop = el.scrollHeight
+    else
+      el.scrollBy({
+        top:
+          (e.key.startsWith('Arrow') ? 52 : el.clientHeight * 0.88) *
+          (e.key.endsWith('Up') || e.shiftKey ? -1 : 1),
+      })
   }
 }
-
 function prev() {
-  if (!detail.value) return
-  tocClickId.value = -1
-  if (index.value <= 0) return
-  goTo(index.value - 1)
+  if (desired.idx > 0) openSection(desired.idx - 1)
 }
-
 function next() {
-  if (!detail.value) return
-  tocClickId.value = -1
-  if (index.value >= detail.value.chapterCount - 1) return
-  goTo(index.value + 1)
+  if (detail.value && desired.idx < detail.value.chapterCount - 1) openSection(desired.idx + 1)
 }
-
 function backToLibrary() {
-  saveProgress()
   router.push('/')
 }
-
+let narrow = window.innerWidth < 1024
 function onResize() {
-  if (window.innerWidth >= 1180 && !sidebarOpen.value) sidebarOpen.value = true
+  const nowNarrow = window.innerWidth < 1024
+  if (nowNarrow && !narrow) sidebarOpen.value = false
+  narrow = nowNarrow
+  realign()
 }
-
-let bodyObserver: ResizeObserver | null = null
-
-// 正文高度会变：图片懒加载撑开、字号/行距调整、窗口缩放。
-// 高度一变可滚动距离就变，进度必须重算，否则会停在旧百分比上。
-watch(bodyEl, (el) => {
-  bodyObserver?.disconnect()
-  if (!el) return
-  bodyObserver = new ResizeObserver(() => {
-    applyRestore()
-    syncScroll()
-  })
-  bodyObserver.observe(el)
+watch([sidebarOpen, tab], () => {
+  if (sidebarOpen.value) scrollActiveIntoView()
 })
-
 onMounted(() => {
   boot()
   window.addEventListener('keydown', onKey)
   window.addEventListener('resize', onResize)
+  window.addEventListener('pagehide', onPageHide)
+  document.addEventListener('visibilitychange', onHide)
   document.addEventListener('fullscreenchange', onFullscreenChange)
 })
-
+onBeforeRouteLeave(async () => {
+  await saveProgress()
+})
 onBeforeUnmount(() => {
-  bodyObserver?.disconnect()
-  bodyObserver = null
-  // 「返回书架」已经存过一次的话不再重复发请求
-  if (Date.now() - lastSave > 800) saveProgress()
+  saveProgress()
+  disposed = true
+  activeRequest?.abort()
+  clearListeners()
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('pagehide', onPageHide)
+  document.removeEventListener('visibilitychange', onHide)
   document.removeEventListener('fullscreenchange', onFullscreenChange)
 })
 </script>
@@ -548,41 +852,42 @@ onBeforeUnmount(() => {
     <!-- 顶部阅读进度条 -->
     <div v-if="settings.showRuler" class="absolute inset-x-0 top-0 z-50 h-[2px] bg-transparent">
       <div
-        class="h-full transition-[width] duration-200"
-        :style="{ width: overall * 100 + '%', background: 'var(--c-accent)' }"
+        class="h-full transition-transform duration-150"
+        :style="{
+          width: '100%',
+          transformOrigin: 'left',
+          transform: `scaleX(${overall})`,
+          background: 'var(--c-accent)',
+        }"
       />
     </div>
 
     <div class="relative flex min-h-0 flex-1">
       <!-- ---------------------------------------------------------- 侧栏 -->
-      <!--
-        收起只有一种手段：margin-left 0 ⇄ -302px。
-        不要改用 translate 或 width 过渡：窄屏是 absolute、宽屏是 relative（1024 断点），
-        一旦跨断点时切换属性，两个过渡不同步，侧栏会在拖拽窗口时先"弹出来"再滑走。
-        宽度也固定 302px，避免收起时宽度归零把内容裁光。
-      -->
       <div
         v-if="sidebarOpen"
         class="absolute inset-0 z-30 bg-black/45 backdrop-blur-[2px] lg:hidden"
         @click="sidebarOpen = false"
       />
       <aside
-        class="absolute inset-y-0 left-0 z-40 w-[302px] shrink-0 overflow-hidden border-r transition-[margin] duration-300 ease-out lg:relative lg:z-0"
-        :class="sidebarOpen ? 'ml-0' : '-ml-[302px]'"
+        v-if="sidebarOpen"
+        class="absolute inset-y-0 left-0 z-40 w-[302px] max-w-[90vw] shrink-0 overflow-hidden border-r lg:relative lg:z-0"
         :style="{
-          background: theme.dark ? 'color-mix(in srgb, var(--r-bg) 88%, #ffffff 4%)' : 'color-mix(in srgb, var(--r-bg) 82%, #ffffff 40%)',
+          background: theme.dark
+            ? 'color-mix(in srgb, var(--r-bg) 88%, #ffffff 4%)'
+            : 'color-mix(in srgb, var(--r-bg) 82%, #ffffff 40%)',
           borderColor: 'var(--r-line)',
           color: 'var(--r-fg)',
         }"
       >
-        <div class="flex h-full w-[302px] flex-col">
+        <div class="flex h-full w-full flex-col">
           <!-- 书信息 -->
           <div class="px-4 pt-4 pb-3">
             <div class="flex items-start gap-1.5">
               <div class="min-w-0 flex-1">
                 <!-- 书名跟随正文字体：这里是"这本书"的身份，读者选了什么字体就该是什么字体 -->
                 <h1
-                  class="line-clamp-2 text-[14px] leading-snug"
+                  class="line-clamp-2 text-[17px] font-semibold leading-snug"
                   :style="{ fontFamily: 'var(--r-font)' }"
                 >
                   {{ detail?.title }}
@@ -608,7 +913,12 @@ onBeforeUnmount(() => {
               >
                 <div
                   class="h-full rounded-full transition-[width] duration-300"
-                  :style="{ width: overall * 100 + '%', background: 'var(--c-accent)' }"
+                  :style="{
+                    width: '100%',
+                    transformOrigin: 'left',
+                    transform: `scaleX(${overall})`,
+                    background: 'var(--c-accent)',
+                  }"
                 />
               </div>
               <span class="mono-num text-[10px]" :style="{ color: 'var(--c-subtle)' }">
@@ -632,13 +942,21 @@ onBeforeUnmount(() => {
 
           <div class="mx-3 border-t" :style="{ borderColor: 'var(--r-line)' }" />
 
+          <div v-if="tab === 'toc' && tocAll.length > 6" class="mx-3 mt-3">
+            <label class="input" style="height: 32px">
+              <UIcon name="i-lucide-search" class="size-3.5 opacity-60" />
+              <input type="search" aria-label="搜索目录" placeholder="搜索目录" v-model="tocQuery" />
+            </label>
+          </div>
           <!-- 列表 -->
           <div class="scroll-slim min-h-0 flex-1 overflow-y-auto px-2 py-2">
             <!-- 目录（EPUB 无内置目录时，退化为按书脊顺序的章节列表） -->
             <template v-if="tab === 'toc'">
               <template v-if="tocRows.length">
+                <p v-if="!visibleRows.length" class="p-4 text-center text-xs opacity-70">没有匹配的章节</p>
                 <div
-                  v-for="t in tocRows"
+                  v-for="t in visibleRows"
+                  v-memo="[t.id, t.open, t.id === activeTocId, tocQuery]"
                   :key="t.id"
                   :data-toc="t.id"
                   class="toc-row"
@@ -647,7 +965,7 @@ onBeforeUnmount(() => {
                   :style="{ paddingLeft: TOC_PAD + t.depth * TOC_STEP + 'px' }"
                 >
                   <button
-                    v-if="t.children.length"
+                    v-if="t.children.length && !tocQuery"
                     class="toc-toggle"
                     :aria-expanded="t.open"
                     :title="t.open ? '收起' : '展开'"
@@ -665,7 +983,7 @@ onBeforeUnmount(() => {
                     class="toc-label"
                     :disabled="t.chapter < 0"
                     :title="t.title"
-                    @click="t.chapter >= 0 && (tocClickId = t.id, goTo(t.chapter, t.anchor))"
+                    @click="t.chapter >= 0 && (openSection(t.chapter, t.anchor), (tocClickId = t.id))"
                   >
                     {{ t.title || '（未命名）' }}
                   </button>
@@ -685,7 +1003,7 @@ onBeforeUnmount(() => {
                   :style="{ paddingLeft: TOC_PAD + 'px' }"
                 >
                   <span class="toc-num">{{ i + 1 }}</span>
-                  <button class="toc-label" @click="goTo(i)">
+                  <button class="toc-label" @click="openSection(i)">
                     {{ c.title || '第 ' + (i + 1) + ' 节' }}
                   </button>
                 </div>
@@ -703,7 +1021,8 @@ onBeforeUnmount(() => {
                 <kbd
                   class="rounded-[var(--radius-xs)] border px-1 py-0.5 text-[10px]"
                   :style="{ borderColor: 'var(--r-line)' }"
-                >B</kbd>
+                  >B</kbd
+                >
                 添加。
               </div>
               <div
@@ -713,12 +1032,13 @@ onBeforeUnmount(() => {
                 :style="{ background: 'color-mix(in srgb, var(--r-fg) 5%, transparent)' }"
               >
                 <button class="block w-full cursor-pointer text-left" @click="gotoBookmark(bm)">
-                  <div class="flex items-center gap-1.5">
-                    <UIcon name="i-lucide-bookmark" class="size-3 shrink-0" :style="{ color: 'var(--c-accent)' }" />
+                  <div class="flex items-start gap-1.5 pr-7">
+                    <UIcon
+                      name="i-lucide-bookmark"
+                      class="mt-[2px] size-3 shrink-0"
+                      :style="{ color: 'var(--c-accent)' }"
+                    />
                     <span class="line-clamp-1 flex-1 text-[12px]">{{ bm.title }}</span>
-                    <span class="mono-num text-[10px]" :style="{ color: 'var(--c-subtle)' }">
-                      {{ Math.round(bm.percent * 100) }}%
-                    </span>
                   </div>
                   <p
                     v-if="bm.snippet"
@@ -727,7 +1047,14 @@ onBeforeUnmount(() => {
                   >
                     {{ bm.snippet }}
                   </p>
-                  <p class="mt-1 text-[10px]" :style="{ color: 'var(--c-faint)' }">{{ formatDate(bm.createdAt) }}</p>
+                  <div class="mt-1 flex items-baseline justify-between gap-2">
+                    <span class="text-[10px]" :style="{ color: 'var(--c-faint)' }">
+                      {{ formatDate(bm.createdAt) }}
+                    </span>
+                    <span class="mono-num shrink-0 text-[10px]" :style="{ color: 'var(--c-subtle)' }">
+                      {{ Math.round(bm.percent * 100) }}%
+                    </span>
+                  </div>
                 </button>
                 <button
                   class="bm-del hover-reveal absolute top-1.5 right-1.5 flex size-6 cursor-pointer items-center justify-center rounded-[var(--radius-sm)]"
@@ -741,174 +1068,274 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="border-t px-2 py-2" :style="{ borderColor: 'var(--r-line)' }">
-            <AppButton
-              variant="ghost"
-              size="sm"
-              icon="i-lucide-arrow-left"
-              class="w-full"
-              @click="backToLibrary"
-            >
+            <AppButton variant="ghost" size="sm" icon="i-lucide-arrow-left" class="w-full" @click="backToLibrary">
               返回书架
             </AppButton>
           </div>
         </div>
       </aside>
 
-      <!-- ---------------------------------------------------------- 正文 -->
-      <div class="relative flex min-w-0 flex-1 flex-col">
-        <!-- 顶栏 -->
-        <header
-          class="absolute inset-x-0 top-0 z-20 flex h-[52px] items-center gap-1 px-3 transition-colors duration-300"
-          :style="{
-            background: atTop
-              ? 'transparent'
-              : 'color-mix(in srgb, var(--r-bg) 86%, transparent)',
-            backdropFilter: atTop ? 'none' : 'blur(10px)',
-            borderBottom: atTop ? '1px solid transparent' : '1px solid var(--r-line)',
-            color: 'var(--r-fg)',
-          }"
-        >
-          <AppButton variant="ghost" square title="返回书架" @click="backToLibrary">
-            <UIcon name="i-lucide-arrow-left" class="size-4" />
-          </AppButton>
+      <!-- 阅读区 -->
+      <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <header class="read-bar">
+          <AppButton variant="ghost" square icon="i-lucide-arrow-left" title="返回书架" @click="backToLibrary" />
           <AppButton
-            v-if="!sidebarOpen"
             variant="ghost"
             square
-            title="展开侧栏"
-            @click="sidebarOpen = true"
-          >
-            <UIcon name="i-lucide-panel-left" class="size-4" />
-          </AppButton>
-
-          <div class="ml-1 min-w-0 flex-1">
-            <div class="flex items-baseline gap-1.5">
-              <span
-                class="hidden max-w-[38%] shrink-0 truncate text-[11px] sm:inline"
-                :style="{ color: 'var(--c-muted)' }"
-              >
-                {{ detail?.title }}
-              </span>
-              <span class="hidden shrink-0 text-[11px]" :style="{ color: 'var(--c-faint)' }">·</span>
-              <span class="truncate text-[13px]" :style="{ color: 'var(--c-fg-2)' }">
-                {{ displayTitle }}
-              </span>
-              <span class="mono-num ml-auto shrink-0 pl-2 text-[11px]" :style="{ color: 'var(--c-subtle)' }">
-                {{ Math.round(overall * 100) }}%
-              </span>
-            </div>
+            icon="i-lucide-panel-left"
+            :aria-pressed="sidebarOpen"
+            title="显示或隐藏目录"
+            @click="sidebarOpen = !sidebarOpen"
+          />
+          <div class="mr-auto ml-2 min-w-0 flex-1 truncate text-[13px]">
+            <span v-if="!sidebarOpen" class="hidden opacity-60 lg:inline">{{ detail?.title }}　/　</span>
+            <span v-if="chapter" class="font-medium">{{ displayTitle }}</span>
           </div>
-
-          <AppButton variant="ghost" square title="添加书签（B）" @click="addBookmark">
-            <UIcon name="i-lucide-bookmark-plus" class="size-4" />
-          </AppButton>
+          <div class="hidden sm:block">
+            <Segmented
+              :model-value="original ? 'original' : 'plain'"
+              :options="steps"
+              compact
+              @update:model-value="setMode"
+            />
+          </div>
           <AppButton
-            variant="ghost"
-            square
-            :title="isFullscreen ? '退出全屏' : '全屏'"
-            @click="toggleFullscreen"
+            variant="subtle"
+            size="sm"
+            class="sm:hidden"
+            :title="original ? '切换至简洁模式' : '切换至原书排版'"
+            @click="setMode(original ? 'plain' : 'original')"
           >
-            <UIcon :name="isFullscreen ? 'i-lucide-shrink' : 'i-lucide-maximize-2'" class="size-4" />
+            {{ original ? '原书' : '简洁' }}
           </AppButton>
+          <span class="mx-2 hidden h-5 w-px bg-[var(--r-line)] sm:block" />
           <AppButton
             variant="ghost"
             square
+            icon="i-lucide-bookmark-plus"
+            title="添加书签（B）"
+            :disabled="!ready"
+            @click="addBookmark"
+          />
+          <AppButton
+            variant="ghost"
+            square
+            class="hidden sm:inline-flex"
+            :icon="isFullscreen ? 'i-lucide-shrink' : 'i-lucide-maximize-2'"
+            title="切换全屏"
+            @click="toggleFullscreen"
+          />
+          <AppButton
+            variant="ghost"
+            square
+            icon="i-lucide-settings-2"
             title="阅读设置"
             :aria-pressed="settingsOpen"
             @click="settingsOpen = !settingsOpen"
-          >
-            <UIcon name="i-lucide-type" class="size-4" />
-          </AppButton>
+          />
         </header>
-
-        <!-- 滚动区 -->
-        <div ref="scroller" class="scroll-slim min-h-0 flex-1 overflow-y-auto pt-[52px]" @scroll.passive="onScroll">
-          <div v-if="booting" class="flex h-full items-center justify-center gap-2" :style="{ color: 'var(--c-subtle)' }">
-            <UIcon name="i-lucide-loader-circle" class="spin-slow size-4" />
-            <span class="text-[13px]">正在载入…</span>
-          </div>
-
-          <div v-else-if="fatal" class="mx-auto max-w-md px-6 py-24 text-center">
-            <UIcon name="i-lucide-triangle-alert" class="mx-auto size-7" :style="{ color: 'var(--c-faint)' }" />
-            <p class="mt-3 text-[13px] leading-relaxed">{{ fatal }}</p>
-            <AppButton variant="default" size="sm" class="mx-auto mt-4" @click="backToLibrary">
-              返回书架
-            </AppButton>
-          </div>
-
-          <div v-else class="reader-inner">
-            <h1 v-if="settings.chapterTitle" class="reader-chapter-title">{{ displayTitle }}</h1>
-
-            <div v-if="chapterError" class="py-16 text-center text-[13px] opacity-70">
-              {{ chapterError }}
-              <AppButton variant="default" size="sm" class="mx-auto mt-3" @click="goTo(index)">重试</AppButton>
-            </div>
-
-            <div v-else ref="bodyEl" class="reader-body">
-              <template v-for="(b, i) in blocks" :key="i">
-                <hr v-if="b.t === 'hr'" class="blk blk-hr" :data-a="b.a" />
-                <figure v-else-if="b.t === 'img'" class="blk blk-img" :data-a="b.a">
-                  <img
-                    :src="assetUrl(b.src)"
-                    :alt="b.x || '插图'"
-                    loading="lazy"
-                    decoding="async"
-                    @click="openImage(b.src)"
-                  />
-                  <figcaption v-if="b.x">{{ b.x }}</figcaption>
-                </figure>
-                <div v-else class="blk" :class="'blk-' + b.t" :data-a="b.a">{{ b.x }}</div>
-              </template>
-            </div>
-
-            <div
-              class="mt-14 flex items-center justify-between gap-3 border-t pt-5 pb-2"
-              :style="{ borderColor: 'var(--r-line)' }"
-            >
-              <AppButton
-                variant="default"
-                size="sm"
-                icon="i-lucide-chevron-left"
-                :disabled="index <= 0"
-                @click="prev"
-              >
-                上一章
-              </AppButton>
-              <span class="mono-num text-[11px]" :style="{ color: 'var(--c-subtle)' }">
-                {{ index + 1 }} / {{ detail?.chapterCount }}
-              </span>
-              <AppButton
-                variant="default"
-                size="sm"
-                trailing="i-lucide-chevron-right"
-                :disabled="index >= (detail?.chapterCount || 1) - 1"
-                @click="next"
-              >
-                下一章
-              </AppButton>
-            </div>
-          </div>
-        </div>
-
-        <!-- 加载遮罩（切章） -->
         <div
-          v-if="loadingChapter && !booting"
-          class="pointer-events-none absolute inset-x-0 top-[52px] z-10 flex justify-center pt-2"
+          v-if="fatal || chapterError"
+          role="alert"
+          class="mx-auto flex max-w-md flex-1 flex-col items-center justify-center gap-4 px-6 text-center"
         >
-          <span
-            class="flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] shadow-sm"
-            :style="{
-              background: 'color-mix(in srgb, var(--r-bg) 92%, var(--r-fg))',
-              color: 'var(--c-muted)',
-            }"
-          >
-            <UIcon name="i-lucide-loader-circle" class="spin-slow size-3" />
-            载入中
-          </span>
+          <UIcon name="i-lucide-triangle-alert" class="size-7 opacity-60" />
+          <p class="break-all">{{ fatal || chapterError }}</p>
+          <div class="flex gap-2">
+            <AppButton size="sm" @click="backToLibrary">返回书架</AppButton>
+            <AppButton v-if="!fatal" size="sm" @click="goTo(desired.idx, desired.anchor, desired.offset)"
+              >重试</AppButton
+            >
+            <AppButton v-if="original && !fatal" size="sm" variant="primary" @click="setMode('plain')"
+              >使用简洁模式</AppButton
+            >
+          </div>
         </div>
+        <div
+          v-else
+          class="reading-stage"
+          :aria-busy="booting || loadingChapter"
+          @wheel="onWheel"
+          @touchstart.passive="touchStart"
+          @touchend.passive="touchEnd"
+        >
+          <iframe
+            v-for="layer in layers"
+            :key="layer.seq"
+            class="book-frame"
+            :class="{ 'is-staging': layer.seq !== renderKey }"
+            :inert="layer.seq !== renderKey"
+            :aria-hidden="layer.seq !== renderKey"
+            title="原书排版"
+            sandbox="allow-same-origin"
+            referrerpolicy="no-referrer"
+            :srcdoc="layer.content.original?.document"
+            @load="onFrameLoad($event, layer.seq)"
+          />
+          <div
+            v-if="chapter && !chapter.original"
+            ref="scroller"
+            tabindex="0"
+            aria-label="章节正文"
+            class="read-scroll"
+            :class="{ 'is-paged': settings.paged }"
+            @scroll.passive="onScroll"
+            @pointerdown="cancelRestore"
+          >
+            <div class="reader-inner" ref="bodyEl">
+              <div ref="flow" class="page-flow" @scroll.passive="onScroll">
+                <h1 v-if="titlePlan.supplement" class="reader-chapter-title">{{ titlePlan.supplement }}</h1>
+                <div class="reader-body" v-memo="[chapter, titlePlan.lead]">
+                  <template v-for="(b, i) in chapter?.blocks" :key="i">
+                    <hr v-if="b.t === 'hr'" class="blk blk-hr" :data-a="b.a" />
+                    <figure v-else-if="b.t === 'img'" class="blk blk-img" :data-a="b.a">
+                      <img
+                        :src="assetUrl(b.src)"
+                        :alt="b.x || '插图'"
+                        loading="lazy"
+                        decoding="async"
+                        @load="queueLayout"
+                        @error="queueLayout"
+                        @click="openImage(b.src)"
+                      />
+                      <figcaption v-if="b.x">{{ b.x }}</figcaption>
+                    </figure>
+                    <div
+                      v-else
+                      class="blk"
+                      :class="['blk-' + b.t, i === titlePlan.lead && 'blk-lead']"
+                      :data-a="b.a"
+                    >
+                      {{ b.x }}
+                    </div>
+                  </template>
+                </div>
+              </div>
+            </div>
+          </div>
+          <span v-if="!chapter && (booting || loadingChapter)" role="status" class="chapter-loading"
+            >正在排版…</span
+          >
+        </div>
+        <footer v-if="!fatal && detail" class="read-foot">
+          <template v-if="settings.paged">
+            <AppButton
+              variant="ghost"
+              size="sm"
+              square
+              icon="i-lucide-chevrons-left"
+              title="上一章（Shift + ←）"
+              :disabled="index <= 0"
+              @click="prev"
+            />
+            <AppButton
+              variant="ghost"
+              size="sm"
+              icon="i-lucide-chevron-left"
+              aria-label="上一页"
+              title="上一页（←）"
+              :disabled="!ready || (index <= 0 && !pageNo)"
+              @click="turn(-1)"
+            >
+              <span class="hidden sm:block">上一页</span>
+            </AppButton>
+            <div class="flex min-w-0 flex-1 items-center justify-center gap-3">
+              <span class="page-counter mono-num whitespace-nowrap" aria-live="polite" aria-atomic="true">
+                {{ pageNo + 1 }} / {{ pageCount }} 页
+              </span>
+              <input
+                v-if="pageCount > 1"
+                type="range"
+                aria-label="跳转本章页码"
+                min="1"
+                :max="pageCount"
+                :value="pageNo + 1"
+                class="ui-range min-w-10 max-w-[280px] flex-1"
+                :style="{ '--range-pct': (pageNo / (pageCount - 1)) * 100 + '%' }"
+                @input="jumpPage(Number(($event.target as HTMLInputElement).value) - 1)"
+                @pointerup="($event.target as HTMLInputElement).blur()"
+              />
+              <span class="mono-num hidden sm:inline" title="全书阅读进度">{{ Math.round(overall * 100) }}%</span>
+            </div>
+            <AppButton
+              variant="ghost"
+              size="sm"
+              trailing="i-lucide-chevron-right"
+              aria-label="下一页"
+              title="下一页（→）"
+              :disabled="!ready || (index >= detail.chapterCount - 1 && pageNo >= pageCount - 1)"
+              @click="turn(1)"
+            >
+              <span class="hidden sm:block">下一页</span>
+            </AppButton>
+            <AppButton
+              variant="ghost"
+              size="sm"
+              square
+              icon="i-lucide-chevrons-right"
+              title="下一章（Shift + →）"
+              :disabled="index >= detail.chapterCount - 1"
+              @click="next"
+            />
+          </template>
+          <template v-else>
+            <AppButton
+              variant="ghost"
+              size="sm"
+              icon="i-lucide-chevron-left"
+              :disabled="index <= 0"
+              title="上一章（←）"
+              @click="prev"
+              ><span class="hidden sm:block">上一章</span></AppButton
+            >
+            <div class="flex min-w-0 flex-1 items-center justify-center gap-3">
+              <span class="mono-num whitespace-nowrap">{{ index + 1 }} / {{ detail.chapterCount }}</span>
+              <input
+                v-if="detail.chapterCount > 1"
+                aria-label="跳转章节"
+                type="range"
+                min="1"
+                :max="detail.chapterCount"
+                :value="index + 1"
+                class="ui-range min-w-10 max-w-[280px] flex-1"
+                :style="{ '--range-pct': (index / (detail.chapterCount - 1)) * 100 + '%' }"
+                @change="openSection(Number(($event.target as HTMLInputElement).value) - 1)"
+              />
+              <span class="mono-num">{{ Math.round(overall * 100) }}%</span>
+            </div>
+            <AppButton
+              variant="ghost"
+              size="sm"
+              trailing="i-lucide-chevron-right"
+              :disabled="index >= detail.chapterCount - 1"
+              title="下一章（→）"
+              @click="next"
+              ><span class="hidden sm:block">下一章</span></AppButton
+            >
+          </template>
+        </footer>
+        <AppButton
+          v-if="footnoteReturn"
+          size="sm"
+          class="absolute bottom-16 left-4 z-10 shadow-sm"
+          icon="i-lucide-undo-2"
+          @click="returnFromNote"
+          >返回原处</AppButton
+        >
+        <button
+          v-if="settingsOpen"
+          class="absolute inset-0 z-20 cursor-default"
+          aria-label="收起阅读设置"
+          @click="settingsOpen = false"
+        />
 
         <!-- 设置抽屉 -->
-        <transition enter-active-class="transition duration-200 ease-out" enter-from-class="translate-x-6 opacity-0" leave-active-class="transition duration-150 ease-in" leave-to-class="translate-x-6 opacity-0">
+        <transition
+          enter-active-class="transition duration-200 ease-out"
+          enter-from-class="translate-x-6 opacity-0"
+          leave-active-class="transition duration-150 ease-in"
+          leave-to-class="translate-x-6 opacity-0"
+        >
           <div
             v-if="settingsOpen"
             class="panel absolute top-[56px] right-3 bottom-3 z-30 flex w-[338px] max-w-[calc(100vw-24px)] flex-col overflow-hidden"
@@ -934,12 +1361,22 @@ onBeforeUnmount(() => {
               </div>
             </div>
             <div class="scroll-slim flex-1 overflow-y-auto px-4 py-3">
-              <TypographyPanel />
+              <Segmented
+                class="mb-3"
+                :model-value="original ? 'original' : 'plain'"
+                :options="[
+                  { label: '简洁排版', value: 'plain' },
+                  { label: '原书排版', value: 'original' },
+                ]"
+                @update:model-value="setMode"
+              />
+              <TypographyPanel :original="original" />
               <p
                 class="mt-3 border-t pt-2.5 text-[11px] leading-relaxed"
                 :style="{ borderColor: 'var(--c-line)', color: 'var(--c-faint)' }"
               >
-                当前字体：{{ fontOf(settings.fontFamily).name }} · 设置仅保存在本浏览器，不同设备各自独立。
+                {{ original ? '备用字体' : '当前字体' }}　{{ fontOf(settings.fontFamily).name }} ·
+                设置仅保存在本浏览器，不同设备各自独立。
               </p>
             </div>
           </div>
@@ -947,26 +1384,6 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 图片放大：点击图片打开，点任意处或 Esc 关闭 -->
-    <teleport to="body">
-      <div
-        v-if="lightbox"
-        class="fixed inset-0 z-[95] flex cursor-zoom-out items-center justify-center bg-black/88 p-4 backdrop-blur-sm"
-        @click="closeImage"
-      >
-        <img
-          :src="lightbox"
-          class="max-h-full max-w-full rounded object-contain shadow-[0_30px_80px_-30px_rgba(0,0,0,.8)]"
-          alt=""
-        />
-        <button
-          class="absolute top-4 right-4 flex size-9 cursor-pointer items-center justify-center rounded-full bg-white/12 text-white/85 transition hover:bg-white/20"
-          title="关闭"
-          @click.stop="closeImage"
-        >
-          <UIcon name="i-lucide-x" class="size-4" />
-        </button>
-      </div>
-    </teleport>
+    <ImageViewer v-if="lightbox" :src="lightbox" @close="closeImage" />
   </div>
 </template>

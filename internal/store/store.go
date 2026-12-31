@@ -44,7 +44,9 @@ type Book struct {
 	Finished      bool           `json:"finished"`
 	Available     bool           `json:"available"`
 	// HasCover 不落库：由缩略图文件是否存在决定
-	HasCover bool `json:"hasCover"`
+	HasCover     bool   `json:"hasCover"`
+	CoverPending bool   `json:"coverPending,omitempty"`
+	Revision     string `json:"revision,omitempty"`
 }
 
 // Bookmark 书签
@@ -77,6 +79,7 @@ CREATE TABLE IF NOT EXISTS books (
     epub_version     TEXT    NOT NULL DEFAULT '',
     size             INTEGER NOT NULL DEFAULT 0,
     mtime            INTEGER NOT NULL DEFAULT 0,
+    revision         TEXT    NOT NULL DEFAULT '',
     chapter_count    INTEGER NOT NULL DEFAULT 0,
     spine_json       TEXT    NOT NULL DEFAULT '[]',
     toc_json         TEXT    NOT NULL DEFAULT '[]',
@@ -123,6 +126,18 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("初始化数据库失败: %w", err)
 	}
+	// v1.8.x 的秒级 mtime 继续保留，额外记录高精度时间和大小。
+	var columns int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM pragma_table_info('books') WHERE name='revision'").Scan(&columns); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if columns == 0 {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE books ADD COLUMN revision TEXT NOT NULL DEFAULT ''"); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("升级书库失败: %w", err)
+		}
+	}
 	return &Store{db: db}, nil
 }
 
@@ -131,7 +146,7 @@ func (s *Store) Close() error { return s.db.Close() }
 
 const bookColumns = `id, path, path_key, title, author, publisher, language, description, epub_version,
 size, mtime, chapter_count, spine_json, toc_json, added_at, opened_at,
-progress_chapter, progress_offset, progress_percent, progress_title, finished`
+progress_chapter, progress_offset, progress_percent, progress_title, finished, revision`
 
 func scanBook(sc interface{ Scan(...any) error }) (*Book, error) {
 	var (
@@ -141,34 +156,102 @@ func scanBook(sc interface{ Scan(...any) error }) (*Book, error) {
 	)
 	err := sc.Scan(&b.ID, &b.Path, &b.PathKey, &b.Title, &b.Author, &b.Publisher, &b.Language,
 		&b.Description, &b.Version, &b.Size, &b.MTime, &b.ChapterCount, &spineJSON, &tocJSON,
-		&b.AddedAt, &b.OpenedAt, &b.Chapter, &b.Offset, &b.Percent, &b.ProgressTitle, &finished)
+		&b.AddedAt, &b.OpenedAt, &b.Chapter, &b.Offset, &b.Percent, &b.ProgressTitle, &finished, &b.Revision)
 	if err != nil {
 		return nil, err
 	}
 	b.Finished = finished != 0
-	_ = json.Unmarshal([]byte(spineJSON), &b.Spine)
-	_ = json.Unmarshal([]byte(tocJSON), &b.TOC)
+	if err := json.Unmarshal([]byte(spineJSON), &b.Spine); err != nil {
+		return nil, fmt.Errorf("读取章节索引失败: %w", err)
+	}
+	if err := json.Unmarshal([]byte(tocJSON), &b.TOC); err != nil {
+		return nil, fmt.Errorf("读取目录失败: %w", err)
+	}
 	return &b, nil
 }
 
-// List 列出全部书籍，最近阅读优先
+// 书架和文件请求不读取章节、目录和长简介。所有排序字段保持兼容。
+const shelfColumns = `id,path,title,author,publisher,language,epub_version,size,mtime,chapter_count,
+    added_at,opened_at,progress_chapter,progress_offset,progress_percent,progress_title,finished,revision`
+const recentOrder = ` ORDER BY CASE WHEN opened_at > 0 THEN opened_at ELSE added_at END DESC, id DESC`
+
+type scanner interface{ Scan(...any) error }
+
+func scanShelf(row scanner) (*Book, error) {
+	var b Book
+	err := row.Scan(&b.ID, &b.Path, &b.Title, &b.Author, &b.Publisher, &b.Language, &b.Version, &b.Size, &b.MTime, &b.ChapterCount, &b.AddedAt, &b.OpenedAt, &b.Chapter, &b.Offset, &b.Percent, &b.ProgressTitle, &b.Finished, &b.Revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
 func (s *Store) List(ctx context.Context) ([]*Book, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+bookColumns+` FROM books
-		ORDER BY CASE WHEN opened_at > 0 THEN opened_at ELSE added_at END DESC, id DESC`)
+	rows, err := s.db.QueryContext(ctx, "SELECT "+shelfColumns+" FROM books"+recentOrder)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	books := make([]*Book, 0, 64)
+	out := make([]*Book, 0, 64)
 	for rows.Next() {
-		b, err := scanBook(rows)
+		b, err := scanShelf(rows)
 		if err != nil {
 			return nil, err
 		}
-		books = append(books, b)
+		out = append(out, b)
 	}
-	return books, rows.Err()
+	return out, rows.Err()
+}
+
+type Source struct {
+	ID             int64
+	Path, Revision string
+	Size, MTime    int64
+	ChapterCount   int
+}
+
+const sourceColumns = "id,path,revision,size,mtime,chapter_count"
+
+func scanSource(row scanner) (Source, error) {
+	var v Source
+	err := row.Scan(&v.ID, &v.Path, &v.Revision, &v.Size, &v.MTime, &v.ChapterCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return v, err
+}
+func (s *Store) Source(ctx context.Context, id int64) (Source, error) {
+	return scanSource(s.db.QueryRowContext(ctx, "SELECT "+sourceColumns+" FROM books WHERE id=?", id))
+}
+func (s *Store) Sources(ctx context.Context) ([]Source, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT "+sourceColumns+" FROM books ORDER BY id DESC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Source
+	for rows.Next() {
+		v, err := scanSource(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+func (s *Store) Spine(ctx context.Context, id int64, revision string) ([]epub.Chapter, error) {
+	var data []byte
+	if err := s.db.QueryRowContext(ctx, "SELECT spine_json FROM books WHERE id=? AND revision=?", id, revision).Scan(&data); err != nil {
+		return nil, err
+	}
+	var out []epub.Chapter
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Get 按 ID 获取
@@ -183,55 +266,40 @@ func (s *Store) Get(ctx context.Context, id int64) (*Book, error) {
 
 // GetByPathKey 按路径指纹获取
 func (s *Store) GetByPathKey(ctx context.Context, key string) (*Book, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT `+bookColumns+` FROM books WHERE path_key = ?`, key)
-	b, err := scanBook(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	return b, err
+	return scanShelf(s.db.QueryRowContext(ctx, "SELECT "+shelfColumns+" FROM books WHERE path_key=?", key))
 }
 
 // Upsert 写入或更新书籍（按 path_key 去重），返回记录 ID
 func (s *Store) Upsert(ctx context.Context, b *Book) (int64, error) {
-	spine, _ := json.Marshal(b.Spine)
-	toc, _ := json.Marshal(b.TOC)
+	spine, err := json.Marshal(b.Spine)
+	if err != nil {
+		return 0, err
+	}
+	toc, err := json.Marshal(b.TOC)
+	if err != nil {
+		return 0, err
+	}
 	now := b.AddedAt
 	if now == 0 {
 		now = time.Now().Unix()
 	}
-	res, err := s.db.ExecContext(ctx, `
+	var id int64
+	err = s.db.QueryRowContext(ctx, `
 INSERT INTO books (path, path_key, title, author, publisher, language, description, epub_version,
-  size, mtime, chapter_count, spine_json, toc_json, added_at, opened_at)
-VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+  size, mtime, chapter_count, spine_json, toc_json, added_at, opened_at,revision)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?)
 ON CONFLICT(path_key) DO UPDATE SET
   path=excluded.path, title=excluded.title, author=excluded.author, publisher=excluded.publisher,
   language=excluded.language, description=excluded.description, epub_version=excluded.epub_version,
   size=excluded.size, mtime=excluded.mtime, chapter_count=excluded.chapter_count,
-  spine_json=excluded.spine_json, toc_json=excluded.toc_json`,
+  spine_json=excluded.spine_json, toc_json=excluded.toc_json,revision=excluded.revision RETURNING id`,
 		b.Path, b.PathKey, b.Title, b.Author, b.Publisher, b.Language, b.Description, b.Version,
-		b.Size, b.MTime, b.ChapterCount, string(spine), string(toc), now)
-	if err != nil {
-		return 0, err
-	}
-	if id, err := res.LastInsertId(); err == nil && id > 0 {
-		// 冲突更新时 LastInsertId 不可靠，再查一次
-		if existing, e := s.GetByPathKey(ctx, b.PathKey); e == nil {
-			return existing.ID, nil
-		}
-		return id, nil
-	}
-	existing, err := s.GetByPathKey(ctx, b.PathKey)
-	if err != nil {
-		return 0, err
-	}
-	return existing.ID, nil
+		b.Size, b.MTime, b.ChapterCount, string(spine), string(toc), now, b.Revision).Scan(&id)
+	return id, err
 }
 
-// Delete 删除书籍及其书签
+// 外键打开 ON DELETE CASCADE，单条语句一并删除书签。
 func (s *Store) Delete(ctx context.Context, id int64) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM bookmarks WHERE book_id = ?`, id); err != nil {
-		return err
-	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM books WHERE id = ?`, id)
 	if err != nil {
 		return err
@@ -249,12 +317,18 @@ func (s *Store) SaveProgress(ctx context.Context, id int64, chapter int, offset,
 		fin = 1
 	}
 	// finished 一旦置 1 就不再回退：读完后再翻回前面看，不应该把「已读」抹掉
-	_, err := s.db.ExecContext(ctx, `UPDATE books SET
+	res, err := s.db.ExecContext(ctx, `UPDATE books SET
 		progress_chapter = ?, progress_offset = ?, progress_percent = ?, progress_title = ?,
 		progress_at = ?, opened_at = ?, finished = CASE WHEN ? = 1 THEN 1 ELSE finished END
 		WHERE id = ?`,
 		chapter, offset, percent, title, time.Now().Unix(), time.Now().Unix(), fin, id)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ListBookmarks 列出书签
@@ -315,9 +389,6 @@ func (s *Store) DeleteMany(ctx context.Context, ids []int64) (int, error) {
 
 	deleted := 0
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM bookmarks WHERE book_id = ?`, id); err != nil {
-			return 0, err
-		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM books WHERE id = ?`, id)
 		if err != nil {
 			return 0, err

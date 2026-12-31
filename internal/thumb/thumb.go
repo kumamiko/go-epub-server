@@ -1,6 +1,6 @@
 // Package thumb 从 EPUB 中提取封面并生成书架缩略图。
 //
-// 只做一件事：解出一张不超过 200×300 的 JPEG。原图不落盘，解码后的位图用完即弃。
+// 只做一件事：解出一张不超过 400×600 的 JPEG。原图不落盘，解码后的位图用完即弃。
 package thumb
 
 import (
@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 
 	"go-epub/internal/epub"
 )
@@ -89,7 +90,13 @@ func fit(src image.Image) image.Image {
 	}
 	scale := math.Min(float64(MaxWidth)/float64(sw), float64(MaxHeight)/float64(sh))
 	if scale >= 1 {
-		return src
+		if _, ok := src.(*image.YCbCr); ok && sw <= sh {
+			return src
+		}
+		dst := image.NewRGBA(image.Rect(0, 0, sw, sh))
+		draw.Draw(dst, dst.Bounds(), image.White, image.Point{}, draw.Src)
+		draw.Draw(dst, dst.Bounds(), src, b.Min, draw.Over)
+		return padToPortrait(dst)
 	}
 	dw := max(1, int(math.Round(float64(sw)*scale)))
 	dh := max(1, int(math.Round(float64(sh)*scale)))

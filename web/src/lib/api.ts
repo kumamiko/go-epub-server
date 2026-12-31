@@ -33,6 +33,8 @@ export interface Book {
   finished: boolean
   available: boolean
   hasCover: boolean
+  coverPending?: boolean
+  revision?: string
 }
 
 export interface BookDetail extends Book {
@@ -44,6 +46,7 @@ export interface Block {
   t: string
   x: string
   a?: string
+  aliases?: string[]
   /** 仅 t=img 时存在：图片在 EPUB 内的路径 */
   src?: string
 }
@@ -56,6 +59,8 @@ export interface ChapterContent {
   prev: number
   next: number
   blocks: Block[]
+  generated?: boolean
+  original?: { title: string; document: string }
 }
 
 export interface Bookmark {
@@ -102,6 +107,7 @@ export interface ReaderSettings {
   theme: string
   bgColor: string
   textColor: string
+  paged: boolean
   showRuler: boolean
   chapterTitle: boolean
 }
@@ -114,6 +120,7 @@ async function request<T>(url: string, init?: RequestInit & { json?: unknown }):
     opts.body = JSON.stringify(init.json)
   }
   const res = await fetch(url, opts)
+  if (res.ok) return (await res.json()) as T
   const text = await res.text()
   let data: unknown = null
   if (text) {
@@ -123,11 +130,8 @@ async function request<T>(url: string, init?: RequestInit & { json?: unknown }):
       data = text
     }
   }
-  if (!res.ok) {
-    const msg = (data as { error?: string })?.error
-    throw new Error(msg || `请求失败 (${res.status})`)
-  }
-  return data as T
+  const msg = (data as { error?: string })?.error
+  throw new Error(msg || `请求失败 (${res.status})`)
 }
 
 export const api = {
@@ -136,23 +140,29 @@ export const api = {
 
   listBooks: () => request<{ books: Book[] }>('/api/books'),
   getBook: (id: number) => request<BookDetail>(`/api/books/${id}`),
-  addBook: (path: string) =>
-    request<{ book: Book; existed: boolean }>('/api/books', { json: { path } }),
+  addBook: (path: string) => request<{ book: Book; existed: boolean }>('/api/books', { json: { path } }),
   scanDir: (dir: string, recursive: boolean) =>
-    request<{ added: number; existed: number; failed: string[]; found: number }>('/api/books/scan', {
-      json: { dir, recursive },
-    }),
+    request<{ added: number; existed: number; failed: string[]; found: number; truncated: boolean }>(
+      '/api/books/scan',
+      {
+        json: { dir, recursive },
+      },
+    ),
   deleteBook: (id: number) => request<{ ok: boolean }>(`/api/books/${id}`, { method: 'DELETE' }),
-  batchDelete: (ids: number[]) =>
-    request<{ deleted: number }>('/api/books/batch-delete', { json: { ids } }),
+  batchDelete: (ids: number[]) => request<{ deleted: number }>('/api/books/batch-delete', { json: { ids } }),
   refreshBook: (id: number) => request<{ book: Book }>(`/api/books/${id}/refresh`, { method: 'POST' }),
   refreshAll: () =>
-    request<{ updated: number; missing: string[] }>('/api/books/refresh', { method: 'POST' }),
+    request<{ updated: number; missing: string[]; failed: string[] }>('/api/books/refresh', { method: 'POST' }),
 
-  chapter: (id: number, index: number) => request<ChapterContent>(`/api/books/${id}/chapter?index=${index}`),
+  chapter: (id: number, index: number, original = false, signal?: AbortSignal) =>
+    request<ChapterContent>(`/api/books/${id}/chapter?index=${index}${original ? '&layout=original' : ''}`, {
+      signal,
+    }),
 
-  saveProgress: (id: number, body: { chapter: number; offset: number; percent: number; title: string; finished: boolean }) =>
-    request<{ ok: boolean }>(`/api/books/${id}/progress`, { method: 'PUT', json: body, keepalive: true }),
+  saveProgress: (
+    id: number,
+    body: { chapter: number; offset: number; percent: number; title: string; finished: boolean },
+  ) => request<{ ok: boolean }>(`/api/books/${id}/progress`, { method: 'PUT', json: body, keepalive: true }),
 
   listBookmarks: (id: number) => request<{ bookmarks: Bookmark[] }>(`/api/books/${id}/bookmarks`),
   addBookmark: (id: number, body: Omit<Bookmark, 'id' | 'bookId' | 'createdAt'>) =>
@@ -179,4 +189,8 @@ export function formatDate(unix: number): string {
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`
   if (diff < 7 * 86_400_000) return `${Math.floor(diff / 86_400_000)} 天前`
   return d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' })
+}
+
+export function coverUrl(b: Book) {
+  return b.hasCover || b.coverPending ? `/api/books/${b.id}/cover?v=${b.revision || b.mtime}&w=400` : ''
 }

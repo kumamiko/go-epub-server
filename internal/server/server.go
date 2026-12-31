@@ -41,7 +41,14 @@ type Server struct {
 	started  time.Time
 
 	// coverMu 串行化缩略图生成：解码一张大图瞬时占用几十 MB
-	coverMu sync.Mutex
+	coverMu    sync.Mutex
+	noCover    sync.Map
+	coverJobs  chan struct{}
+	coverDone  chan struct{}
+	stopCovers context.CancelFunc
+	scanMu     sync.Mutex
+	// 同一时间最多两份原书文档在解析。
+	formatSlots chan struct{}
 }
 
 // New 初始化服务
@@ -53,7 +60,7 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if opts.CacheBytes <= 0 {
+	if opts.CacheBytes < 0 {
 		opts.CacheBytes = 12 << 20
 	}
 
@@ -75,13 +82,14 @@ func New(opts Options) (*Server, error) {
 	}
 
 	s := &Server{
-		store:    db,
-		dataDir:  opts.DataDir,
-		thumbDir: thumbDir,
-		version:  opts.Version,
-		assets:   assets,
-		cache:    newChapterCache(opts.CacheBytes),
-		started:  time.Now(),
+		store:       db,
+		dataDir:     opts.DataDir,
+		thumbDir:    thumbDir,
+		version:     opts.Version,
+		assets:      assets,
+		cache:       newChapterCache(opts.CacheBytes),
+		formatSlots: make(chan struct{}, 2),
+		started:     time.Now(),
 	}
 
 	s.backfillTitles()
@@ -108,16 +116,22 @@ func New(opts Options) (*Server, error) {
 	r.Handle(http.MethodDelete, "/api/bookmarks/{id}", s.handleDeleteBookmark)
 	r.Handle(http.MethodGet, "/api/fs", s.handleFSList)
 	s.api = r
-	s.backfillCovers()
+	s.startCovers()
 	return s, nil
 }
 
 // Close 释放资源
-func (s *Server) Close() error { return s.store.Close() }
+func (s *Server) Close() error {
+	if s.stopCovers != nil {
+		s.stopCovers()
+		<-s.coverDone
+	}
+	return s.store.Close()
+}
 
 // Handler 返回带中间件的根 handler
 func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
 				log.Printf("panic: %v\n%s", rec, debug.Stack())
@@ -134,7 +148,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.serveStatic(w, r)
-	})
+	}))
 }
 
 // ---------------------------------------------------------------- JSON 辅助
@@ -145,6 +159,10 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 		http.Error(w, `{"error":"编码失败"}`, http.StatusInternalServerError)
 		return
 	}
+	writeJSONBytes(w, status, buf)
+}
+
+func writeJSONBytes(w http.ResponseWriter, status int, buf []byte) {
 	h := w.Header()
 	h.Set("Content-Type", "application/json; charset=utf-8")
 	h.Set("Cache-Control", "no-store")

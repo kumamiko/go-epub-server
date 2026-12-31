@@ -1,31 +1,33 @@
 <script setup lang="ts">
-/**
- * 统一弹窗外壳：遮罩、圆角、阴影、内边距全站一致。
- * 内部按 .sheet-head / .sheet-body / .sheet-foot 三段式排版。
- */
-withDefaults(
-  defineProps<{
-    open: boolean
-    width?: string
-  }>(),
-  { width: 'max-w-[440px]' },
-)
+import { ref, watch, onBeforeUnmount, nextTick } from 'vue'
+const props = withDefaults(defineProps<{ open: boolean; width?: string }>(), { width: 'max-w-[440px]' })
 const emit = defineEmits<{ 'update:open': [boolean] }>()
+const modal = ref<HTMLDialogElement>()
+watch(
+  () => props.open,
+  async () => {
+    await nextTick()
+    const el = modal.value
+    if (!el) return
+    if (props.open && !el.open) el.showModal()
+    if (!props.open && el.open) el.close()
+  },
+  { immediate: true },
+)
+onBeforeUnmount(() => modal.value?.close())
 </script>
 
 <template>
-  <UModal
-    :open="open"
-    :ui="{
-      overlay: 'bg-ink-950/40 backdrop-blur-[3px]',
-      content: `p-0 overflow-hidden rounded-[16px] bg-[var(--app-surface)] ring-0 shadow-none ${width}`,
-    }"
-    @update:open="emit('update:open', $event)"
-  >
-    <template #content>
-      <div class="sheet">
-        <slot />
-      </div>
-    </template>
-  </UModal>
+  <Teleport to="body">
+    <dialog
+      ref="modal"
+      class="app-dialog"
+      :class="width"
+      aria-labelledby="sheet-title"
+      @cancel.prevent="emit('update:open', false)"
+      @click.self="emit('update:open', false)"
+    >
+      <div class="sheet" v-if="open"><slot /></div>
+    </dialog>
+  </Teleport>
 </template>

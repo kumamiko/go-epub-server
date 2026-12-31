@@ -1,20 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import {
-  FONTS,
-  FONT_CANDIDATES,
-  THEMES,
-  buildStack,
-  isFontAvailable,
-  isPresetFont,
-  themeOf,
-} from '../lib/theme'
+import { FONTS, FONT_CANDIDATES, THEMES, buildStack, isFontAvailable, isPresetFont, themeOf } from '../lib/theme'
 import { patchSettings, resetSettings, settings } from '../lib/settings'
 import SliderRow from './SliderRow.vue'
 import Segmented from './Segmented.vue'
 import AppButton from './AppButton.vue'
 import AppSwitch from './AppSwitch.vue'
 
+defineProps<{ original?: boolean }>()
 const theme = computed(() => themeOf(settings.theme))
 
 const customInput = ref('')
@@ -24,9 +17,7 @@ const showAllFonts = ref(false)
 
 // 当前是否使用了预设之外的字体
 const isCustom = computed(() => !isPresetFont(settings.fontFamily))
-const visibleFonts = computed(() =>
-  showAllFonts.value ? availableFonts.value : availableFonts.value.slice(0, 6),
-)
+const visibleFonts = computed(() => (showAllFonts.value ? availableFonts.value : availableFonts.value.slice(0, 6)))
 
 watch(
   () => settings.fontFamily,
@@ -72,6 +63,17 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
 
 <template>
   <div class="text-[var(--c-fg)]">
+    <section class="mb-3 border-b border-[var(--c-line)] pb-3">
+      <label class="field-row cursor-pointer">
+        <span class="field-label">分页阅读</span>
+        <AppSwitch label="分页阅读" :model-value="settings.paged" @update:model-value="set('paged', $event)" />
+      </label>
+      <p class="text-xs leading-relaxed text-[var(--c-muted)]">
+        {{
+          settings.paged ? '滚轮、左右键或左右滑动翻页，章末自动衔接下一章。' : '上下滚动阅读，左右键切换章节。'
+        }}
+      </p>
+    </section>
     <!-- 主题 -->
     <section class="pb-3">
       <div class="eyebrow mb-2">背景主题</div>
@@ -134,7 +136,7 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
     <!-- 字体 -->
     <section class="py-3">
       <div class="mb-2 flex items-baseline justify-between gap-2">
-        <span class="eyebrow shrink-0">字体</span>
+        <span class="eyebrow shrink-0">{{ original ? '备用字体' : '字体' }}</span>
         <span v-if="isCustom" class="truncate text-[11px] text-[var(--c-accent)]" :title="settings.fontFamily">
           自定义：{{ settings.fontFamily }}
         </span>
@@ -154,7 +156,9 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
           @click="set('fontFamily', f.key)"
         >
           <div class="flex items-center justify-between gap-2">
-            <span class="truncate text-[13px] text-[var(--c-fg)]" :style="{ fontFamily: f.stack }">{{ f.name }}</span>
+            <span class="truncate text-[13px] text-[var(--c-fg)]" :style="{ fontFamily: f.stack }">{{
+              f.name
+            }}</span>
             <UIcon
               v-if="settings.fontFamily === f.key"
               name="i-lucide-check"
@@ -174,12 +178,7 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
             placeholder="输入本机字体名，如 微软雅黑"
             @keyup.enter="applyFont(customInput)"
           />
-          <AppButton
-            variant="primary"
-            size="sm"
-            :disabled="!customInput.trim()"
-            @click="applyFont(customInput)"
-          >
+          <AppButton variant="primary" size="sm" :disabled="!customInput.trim()" @click="applyFont(customInput)">
             应用
           </AppButton>
         </div>
@@ -217,7 +216,11 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
         </div>
 
         <p class="mt-1.5 text-[10px] leading-relaxed text-[var(--c-faint)]">
-          字体需在本机（浏览器所在设备）已安装才生效，服务端只保存字体名称。
+          {{
+            original
+              ? '优先用书中字体，缺字或加载失败时用这里选的字体。'
+              : '字体需安装在阅读设备上，偏好保存在当前浏览器。'
+          }}
         </p>
       </div>
     </section>
@@ -226,7 +229,7 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
 
     <!-- 字号与间距 -->
     <section class="py-2">
-      <div class="eyebrow pt-1 pb-1">文字</div>
+      <div class="eyebrow pt-1 pb-1">{{ original ? '基础字号 · 固定字号以原书为准' : '文字' }}</div>
       <SliderRow
         :model-value="settings.fontSize"
         :min="12"
@@ -235,56 +238,58 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
         unit=" px"
         @update:model-value="set('fontSize', $event)"
       />
-      <SliderRow
-        :model-value="settings.lineHeight"
-        :min="1.2"
-        :max="3"
-        :step="0.05"
-        label="行间距"
-        :format="(v) => v.toFixed(2) + ' 倍'"
-        @update:model-value="set('lineHeight', $event)"
-      />
-      <SliderRow
-        :model-value="settings.paragraphSpacing"
-        :min="0"
-        :max="2.5"
-        :step="0.05"
-        label="段间距"
-        :format="(v) => v.toFixed(2) + ' em'"
-        @update:model-value="set('paragraphSpacing', $event)"
-      />
-      <SliderRow
-        :model-value="settings.textIndent"
-        :min="0"
-        :max="4"
-        :step="0.25"
-        label="首行缩进"
-        :format="(v) => (v === 0 ? '无缩进' : v.toFixed(2) + ' em')"
-        @update:model-value="set('textIndent', $event)"
-      />
-      <SliderRow
-        :model-value="settings.letterSpacing"
-        :min="-0.05"
-        :max="0.3"
-        :step="0.005"
-        label="字间距"
-        :format="(v) => v.toFixed(3) + ' em'"
-        @update:model-value="set('letterSpacing', $event)"
-      />
-      <div class="field-row pb-1">
-        <span class="field-label">对齐</span>
-        <div class="w-[152px]">
-          <Segmented
-            :model-value="settings.textAlign"
-            :options="[
-              { label: '两端', value: 'justify' },
-              { label: '左对齐', value: 'left' },
-            ]"
-            compact
-            @update:model-value="set('textAlign', String($event))"
-          />
+      <template v-if="!original">
+        <SliderRow
+          :model-value="settings.lineHeight"
+          :min="1.2"
+          :max="3"
+          :step="0.05"
+          label="行间距"
+          :format="(v) => v.toFixed(2) + ' 倍'"
+          @update:model-value="set('lineHeight', $event)"
+        />
+        <SliderRow
+          :model-value="settings.paragraphSpacing"
+          :min="0"
+          :max="2.5"
+          :step="0.05"
+          label="段间距"
+          :format="(v) => v.toFixed(2) + ' em'"
+          @update:model-value="set('paragraphSpacing', $event)"
+        />
+        <SliderRow
+          :model-value="settings.textIndent"
+          :min="0"
+          :max="4"
+          :step="0.25"
+          label="首行缩进"
+          :format="(v) => (v === 0 ? '无缩进' : v.toFixed(2) + ' em')"
+          @update:model-value="set('textIndent', $event)"
+        />
+        <SliderRow
+          :model-value="settings.letterSpacing"
+          :min="-0.05"
+          :max="0.3"
+          :step="0.005"
+          label="字间距"
+          :format="(v) => v.toFixed(3) + ' em'"
+          @update:model-value="set('letterSpacing', $event)"
+        />
+        <div class="field-row pb-1">
+          <span class="field-label">对齐</span>
+          <div class="w-[152px]">
+            <Segmented
+              :model-value="settings.textAlign"
+              :options="[
+                { label: '两端', value: 'justify' },
+                { label: '左对齐', value: 'left' },
+              ]"
+              compact
+              @update:model-value="set('textAlign', String($event))"
+            />
+          </div>
         </div>
-      </div>
+      </template>
     </section>
 
     <div class="border-t border-[var(--c-line)]" />
@@ -326,12 +331,27 @@ const hasCustomColor = computed(() => !!settings.bgColor || !!settings.textColor
     <section class="pt-2">
       <label class="field-row cursor-pointer">
         <span class="field-label">顶部阅读进度条</span>
-        <AppSwitch :model-value="settings.showRuler" @update:model-value="set('showRuler', $event)" />
+        <AppSwitch
+          label="顶部阅读进度条"
+          :model-value="settings.showRuler"
+          @update:model-value="set('showRuler', $event)"
+        />
       </label>
-      <label class="field-row cursor-pointer">
-        <span class="field-label">正文显示章节标题</span>
-        <AppSwitch :model-value="settings.chapterTitle" @update:model-value="set('chapterTitle', $event)" />
+      <label v-if="!original" class="field-row cursor-pointer">
+        <span class="field-label">自动补全缺失标题</span>
+        <AppSwitch
+          label="自动补全缺失标题"
+          :model-value="settings.chapterTitle"
+          @update:model-value="set('chapterTitle', $event)"
+        />
       </label>
+      <p class="text-xs leading-relaxed text-[var(--c-muted)]">
+        {{
+          original
+            ? '原书模式保留书内标题与样式，不额外补标题。'
+            : '简洁模式仅在章首缺少标题时补全。关闭后只显示原文。'
+        }}
+      </p>
       <AppButton variant="ghost" size="sm" icon="i-lucide-rotate-ccw" class="mt-2 w-full" @click="resetSettings">
         恢复默认排版
       </AppButton>

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -26,7 +27,7 @@ import (
 var webDist embed.FS
 
 var (
-	version = "1.8.5"
+	version = "1.10.0"
 	commit  = "dev"
 	buildAt = "unknown"
 )
@@ -36,9 +37,9 @@ func main() {
 	log.SetPrefix("[go-epub] ")
 
 	var (
-		addr     = flag.String("addr", ":8420", "监听地址，例如 :8420 或 127.0.0.1:8420")
+		addr     = flag.String("addr", ":8420", "默认允许本机和内网直连。仅本机可用 127.0.0.1:8420。显式指定时按地址监听，不额外限制来源")
 		dataDir  = flag.String("data", "", "数据目录（默认：可执行文件同级的 data 目录）")
-		cacheMB  = flag.Int("cache", 12, "章节正文缓存上限（MB），越小内存占用越低")
+		cacheMB  = flag.Int("cache", 12, "章节正文缓存上限（MB），0 关闭缓存")
 		memLimit = flag.Int("memlimit", 0, "Go 软内存上限（MB），0 表示交给运行时自动决定")
 		showVer  = flag.Bool("version", false, "打印版本信息")
 	)
@@ -69,9 +70,21 @@ func main() {
 	}
 	defer srv.Close()
 
+	// 默认启用局域网。显式 -addr 保留之前版本的监听语义，兼容已有部署。
+	defaultLAN := true
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "addr" {
+			defaultLAN = false
+		}
+	})
+	handler := srv.Handler()
+	if defaultLAN {
+		handler = localNetworkOnly(handler)
+	}
+
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           srv.Handler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -84,7 +97,7 @@ func main() {
 		log.Fatalf("端口监听失败: %v", err)
 	}
 
-	printBanner(ln.Addr().(*net.TCPAddr).Port, dir)
+	printBanner(ln.Addr().(*net.TCPAddr), dir, defaultLAN)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -144,11 +157,12 @@ func prepareDir(dir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	probe := filepath.Join(dir, ".write-test")
-	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+	probe, err := os.CreateTemp(dir, ".write-test-*")
+	if err != nil {
 		return "", err
 	}
-	_ = os.Remove(probe)
+	_ = probe.Close()
+	_ = os.Remove(probe.Name())
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return dir, nil
@@ -156,20 +170,46 @@ func prepareDir(dir string) (string, error) {
 	return abs, nil
 }
 
-func printBanner(port int, dataDir string) {
+// 仅检查直连对端，不根据可由请求方填写的转发头判断来源。
+func localNetworkOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !isLocalAddress(peer.Addr()) {
+			http.Error(w, "仅允许本机和内网访问", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLocalAddress(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
+}
+
+func printBanner(addr *net.TCPAddr, dataDir string, defaultLAN bool) {
+	port := addr.Port
 	line := strings.Repeat("─", 46)
 	fmt.Printf("\n  go-epub %s  ·  EPUB 书库与阅读服务\n  %s\n", version, line)
-	fmt.Printf("  本机访问   http://127.0.0.1:%d\n", port)
-	for _, ip := range lanIPs() {
-		fmt.Printf("  局域网     http://%s:%d\n", ip, port)
+	if !addr.IP.IsUnspecified() {
+		fmt.Printf("  访问地址   http://%s\n", addr.String())
+	} else {
+		fmt.Printf("  本机访问   http://127.0.0.1:%d\n", port)
+		ips := lanIPs(defaultLAN)
+		for _, ip := range ips {
+			fmt.Printf("  局域网     http://%s\n", (&net.TCPAddr{IP: ip, Port: port}).String())
+		}
+		if len(ips) == 0 {
+			fmt.Printf("  局域网     暂未检测到内网地址，联网后可用本机的局域网 IP 和端口 %d 访问\n", port)
+		}
 	}
 	fmt.Printf("  数据目录   %s\n", dataDir)
 	fmt.Printf("  数据库     %s\n", filepath.Join(dataDir, "go-epub.db"))
 	fmt.Printf("  %s\n\n", line)
 }
 
-func lanIPs() []string {
-	var out []string
+func lanIPs(defaultLAN bool) []net.IP {
+	var out []net.IP
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return out
@@ -187,8 +227,13 @@ func lanIPs() []string {
 			if !ok || ipnet.IP.IsLoopback() {
 				continue
 			}
-			if ip4 := ipnet.IP.To4(); ip4 != nil {
-				out = append(out, ip4.String())
+			ip, ok := netip.AddrFromSlice(ipnet.IP)
+			if !ok || (defaultLAN && !isLocalAddress(ip)) {
+				continue
+			}
+			// 不展示需要设备特定接口编号的 IPv6 链路本地地址。
+			if ip.Unmap().Is4() || ip.IsPrivate() {
+				out = append(out, ipnet.IP)
 			}
 		}
 	}

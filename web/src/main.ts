@@ -1,13 +1,10 @@
 import './assets/main.css'
+import './assets/shelf.css'
+import './assets/reading.css'
 import { createApp } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
-import ui from '@nuxt/ui/vue-plugin'
-import { addCollection } from '@iconify/vue'
-import iconSet from './icons.json'
+import UIcon from './components/UIcon.vue'
 import App from './App.vue'
-
-// 离线图标：只注册实际用到的一小部分 Lucide 图标
-addCollection(iconSet as never)
 
 const router = createRouter({
   history: createWebHistory(),
@@ -20,4 +17,4 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-createApp(App).use(router).use(ui).mount('#app')
+createApp(App).use(router).component('UIcon', UIcon).mount('#app')

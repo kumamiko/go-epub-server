@@ -27,7 +27,7 @@ function pick(v: string) {
 </script>
 
 <template>
-  <div class="menu">
+  <div class="menu" @keydown.esc.stop="open = false">
     <button type="button" class="ctl ctl-default ctl-sm" :aria-expanded="open" @click="open = !open">
       <UIcon v-if="icon" :name="icon" class="size-3.5 text-[var(--c-subtle)]" />
       <span class="whitespace-nowrap">{{ label }}</span>

@@ -1,6 +1,8 @@
 package epub
 
 import (
+	"bufio"
+	"bytes"
 	"io"
 	"net/url"
 	"path"
@@ -52,54 +54,82 @@ var skipTag = map[string]bool{
 	"canvas":   true,
 	"noscript": true,
 	"head":     true,
+	"rt":       true, // 简洁排版只保留 ruby 基文
+	"rp":       true,
+}
+
+// EPUB 章节无编码声明时按 UTF-8 读取。长篇 ASCII 样式表可能占满编码探测的前 1024 字节。
+func markupReader(r io.Reader) io.Reader {
+	br := bufio.NewReader(r)
+	prefix, _ := br.Peek(1024)
+	_, name, certain := charset.DetermineEncoding(prefix, "")
+	if !certain && name == "windows-1252" && !bytes.Contains(bytes.ToLower(prefix), []byte("charset")) {
+		return br
+	}
+	if name == "utf-8" {
+		return br
+	}
+	decoded, err := charset.NewReaderLabel(name, br)
+	if err != nil {
+		return br
+	}
+	return decoded
 }
 
 // ExtractText 从 XHTML 中流式抽取正文块（文本段 + 图片引用），非文本资源不入内存。
 // baseDir 是当前 XHTML 在 zip 内的目录，用于把 <img src> 解析成绝对路径。
 // 返回块列表与章节标题（<title> 或首个标题段落）。
 func ExtractText(r io.Reader, baseDir string) ([]Block, string, error) {
-	cr, err := charset.NewReader(r, "")
-	if err != nil {
-		cr = r
-	}
-	z := html.NewTokenizer(cr)
+	z := html.NewTokenizer(markupReader(r))
 
 	var (
-		blocks     []Block
-		cur        *strings.Builder
-		curType    string
-		curAnchor  string
-		pendAnchor string
-		titleBuf   strings.Builder
-		inTitle    bool
-		svgDepth   int
-		skipStack  []string
+		blocks    []Block
+		cur       *strings.Builder
+		curType   string
+		anchor    string
+		aliases   []string
+		titleBuf  strings.Builder
+		inTitle   bool
+		svgDepth  int
+		skipStack []string
 
 		// <figcaption> 的文本回填到紧邻的图片块，避免与 alt 重复成两行
 		captionBuf strings.Builder
 		inCaption  bool
 	)
 
+	// 空容器、标题及标题内的 <a name> 可能各有独立目录入口，全部关联到同一个可见块。
+	addAnchor := func(id string, primary bool) {
+		if id == "" || id == anchor {
+			return
+		}
+		if anchor == "" {
+			anchor = id
+			return
+		}
+		if primary {
+			anchor, id = id, anchor
+		}
+		aliases = append(aliases, id)
+	}
+	push := func(b Block) {
+		b.Anchor, b.Aliases = anchor, aliases
+		blocks = append(blocks, b)
+		anchor, aliases = "", nil
+	}
 	flush := func() {
 		if cur == nil {
 			return
 		}
 		text := normalizeBlockText(cur.String())
-		typ := curType
-		anchor := curAnchor
-		if anchor == "" {
-			anchor = pendAnchor
-		}
-		if typ == "" {
-			typ = "p"
+		if text != "" {
+			if curType == "" {
+				curType = "p"
+			}
+			push(Block{Type: curType, Text: text})
 		}
 		cur = nil
 		curType = ""
-		curAnchor = ""
-		pendAnchor = ""
-		if text != "" {
-			blocks = append(blocks, Block{Type: typ, Text: text, Anchor: anchor})
-		}
 	}
 	startBlock := func(t string) {
 		flush()
@@ -121,6 +151,9 @@ func ExtractText(r io.Reader, baseDir string) ([]Block, string, error) {
 		tt := z.Next()
 		switch tt {
 		case html.ErrorToken:
+			if e := z.Err(); e != nil && e != io.EOF {
+				return nil, "", e
+			}
 			flush()
 			title := cleanText(titleBuf.String())
 			if title == "" {
@@ -146,10 +179,16 @@ func ExtractText(r io.Reader, baseDir string) ([]Block, string, error) {
 			nb, _ := z.TagName()
 			name := strings.ToLower(string(nb))
 			if name == "title" {
+				if svgDepth > 0 {
+					continue
+				}
 				if tt == html.StartTagToken {
 					skipStack = append(skipStack, name)
 					inTitle = true
 				}
+				continue
+			}
+			if name == "embed" {
 				continue
 			}
 			if skipTag[name] {
@@ -169,6 +208,7 @@ func ExtractText(r io.Reader, baseDir string) ([]Block, string, error) {
 				continue
 			}
 			if name == "svg" {
+				addAnchor(at.id, false)
 				// SVG 内部只认 <image>，path/text 等不进正文
 				if tt == html.StartTagToken {
 					svgDepth++
@@ -179,7 +219,8 @@ func ExtractText(r io.Reader, baseDir string) ([]Block, string, error) {
 				// 图片单独成块，先收尾当前段落
 				if src := resolveAsset(baseDir, at.src); src != "" {
 					flush()
-					blocks = append(blocks, Block{Type: "img", Src: src, Text: cleanText(at.alt)})
+					addAnchor(at.id, true)
+					push(Block{Type: "img", Src: src, Text: cleanText(at.alt)})
 					cur = nil
 				}
 				continue
@@ -192,15 +233,14 @@ func ExtractText(r io.Reader, baseDir string) ([]Block, string, error) {
 				appendText("\n")
 			case "hr":
 				flush()
-				blocks = append(blocks, Block{Type: "hr", Anchor: at.id})
+				addAnchor(at.id, true)
+				push(Block{Type: "hr"})
 			default:
 				if bt, ok := blockTag[name]; ok {
 					startBlock(bt)
-					if at.id != "" {
-						curAnchor = at.id
-					}
-				} else if at.id != "" && cur == nil && pendAnchor == "" {
-					pendAnchor = at.id
+					addAnchor(at.id, true)
+				} else {
+					addAnchor(at.id, false)
 				}
 			}
 

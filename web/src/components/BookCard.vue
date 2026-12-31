@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { Book } from '../lib/api'
-import { formatSize } from '../lib/api'
+import { coverUrl, formatDate, formatSize } from '../lib/api'
 import BookCover from './BookCover.vue'
 
 const props = withDefaults(
   defineProps<{
     book: Book
+    list?: boolean
     selectable?: boolean
     selected?: boolean
   }>(),
@@ -18,14 +19,7 @@ const emit = defineEmits<{ open: [Book]; remove: [Book]; toggle: [Book] }>()
 // 「读完过」这个事实由右上角角标表达，两者不能互相覆盖
 const pct = computed(() => Math.round(props.book.percent * 100))
 const started = computed(() => props.book.openedAt > 0 || props.book.percent > 0)
-// 带上 mtime 与目标宽度：换了同名文件、或改了缩略图规格时，URL 变化，浏览器不会拿旧图。
-// 宽度需与后端 thumb.MaxWidth 保持一致。
-const COVER_WIDTH = 400
-const coverSrc = computed(() =>
-  props.book.hasCover
-    ? `/api/books/${props.book.id}/cover?v=${props.book.mtime}&w=${COVER_WIDTH}`
-    : '',
-)
+const coverSrc = computed(() => coverUrl(props.book))
 
 function onClick() {
   if (props.selectable) emit('toggle', props.book)
@@ -34,8 +28,24 @@ function onClick() {
 </script>
 
 <template>
-  <div class="group relative">
-    <button type="button" class="block w-full cursor-pointer text-left outline-none" @click="onClick">
+  <div v-if="list" class="group book-row" :data-picked="selected">
+    <button class="flex min-w-0 flex-1 cursor-pointer items-center gap-4 text-left" :aria-pressed="selectable ? selected : undefined" @click="onClick">
+      <span v-if="selectable" class="pick-box"><UIcon v-if="selected" name="i-lucide-check" /></span>
+      <div class="h-[72px] w-[48px] shrink-0 shadow-sm"><BookCover dense :title="book.title" :src="coverSrc" /></div>
+      <div class="min-w-0 flex-1">
+        <div class="truncate text-sm font-semibold" :title="book.title">{{ book.title }}</div>
+        <div class="mt-1 truncate text-xs text-[var(--app-muted)]">{{ book.author || '未知作者' }}</div>
+      </div>
+      <span class="hidden w-[100px] text-xs text-[var(--app-muted)] md:block">{{ book.chapterCount }} 章 · {{ formatSize(book.size) }}</span>
+      <span class="hidden w-[116px] text-xs text-[var(--app-muted)] sm:block">{{ formatDate(book.openedAt || book.addedAt) }}</span>
+      <span class="mono-num w-16 text-right text-xs" :class="!book.available ? 'text-red-700' : 'text-[var(--app-accent)]'">
+        {{ !book.available ? '文件缺失' : (book.finished ? '已读完 · ' : '') + (started ? pct+'%' : '未读') }}
+      </span>
+    </button>
+    <button v-if="!selectable" class="ctl ctl-ghost ctl-square" title="从书架移除" @click="emit('remove',book)"><UIcon name="i-lucide-trash-2" class="size-4" /></button>
+  </div>
+  <div v-else class="group book-tile relative">
+    <button type="button" class="block w-full cursor-pointer text-left" :aria-label="book.title" :aria-pressed="selectable ? selected : undefined" @click="onClick">
       <div
         class="relative aspect-[2/3] w-full rounded-[var(--radius-md)] transition-[transform,box-shadow] duration-300 group-hover:-translate-y-1 group-hover:shadow-[0_18px_32px_-18px_rgba(27,26,23,0.55)]"
         :class="
@@ -75,7 +85,7 @@ function onClick() {
           <UIcon name="i-lucide-check" class="size-3.5" />
         </span>
 
-        <span v-if="book.finished && !selectable" class="badge badge-solid absolute top-2 right-2">已读完</span>
+        <span v-if="book.available && book.finished && !selectable" class="badge badge-solid absolute top-2 right-2">已读完</span>
         <span
           v-else-if="!book.available && !selectable"
           class="badge absolute top-2 right-2 bg-[var(--c-danger)] text-white"
@@ -86,10 +96,10 @@ function onClick() {
     </button>
 
     <div class="mt-2.5">
-      <h3 class="truncate text-[13px] leading-[1.45] font-medium text-[var(--app-ink)]" :title="book.title">
+      <h3 class="truncate text-[14px] leading-[1.5] font-semibold text-[var(--app-ink)]" :title="book.title">
         {{ book.title }}
       </h3>
-      <p class="mt-0.5 truncate text-[11px] text-[var(--app-muted)]">{{ book.author || '未知作者' }}</p>
+      <p class="mt-0.5 truncate text-[12px] text-[var(--app-muted)]">{{ book.author || '未知作者' }}</p>
       <div class="mt-2 flex items-center gap-2">
         <div class="h-[3px] flex-1 overflow-hidden rounded-full bg-[rgba(27,26,23,0.08)]">
           <div

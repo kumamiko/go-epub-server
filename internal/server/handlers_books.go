@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -22,13 +23,15 @@ type bookDetail struct {
 }
 
 type chapterResp struct {
-	BookID       int64        `json:"bookId"`
-	Index        int          `json:"index"`
-	Title        string       `json:"title"`
-	ChapterCount int          `json:"chapterCount"`
-	Prev         int          `json:"prev"`
-	Next         int          `json:"next"`
-	Blocks       []epub.Block `json:"blocks"`
+	BookID       int64          `json:"bookId"`
+	Index        int            `json:"index"`
+	Title        string         `json:"title"`
+	ChapterCount int            `json:"chapterCount"`
+	Prev         int            `json:"prev"`
+	Next         int            `json:"next"`
+	Blocks       []epub.Block   `json:"blocks"`
+	Generated    bool           `json:"generated,omitempty"`
+	Original     *epub.Original `json:"original,omitempty"`
 }
 
 func parseID(r *http.Request, name string) (int64, error) {
@@ -50,10 +53,7 @@ func (s *Server) handleListBooks(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, b := range books {
 		b.Available = fileExists(b.Path)
-		b.Spine = nil
-		b.TOC = nil
-		b.Description = "" // 列表页用不到简介，省掉这部分传输
-		b.HasCover = s.hasCover(b.ID)
+		s.coverStatus(b)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"books": books})
 }
@@ -69,8 +69,22 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "书籍不存在")
 		return
 	}
-	b.Available = fileExists(b.Path)
-	b.HasCover = s.hasCover(b.ID)
+	if info, e := os.Stat(b.Path); e == nil && info.Mode().IsRegular() {
+		b.Available = true
+		if changed(info, b.MTime, b.Size, b.Revision) {
+			if _, _, e = s.addByPath(r, b.Path, false); e != nil {
+				writeError(w, 409, "文件已变化，重新解析失败: "+e.Error())
+				return
+			}
+			b, e = s.store.Get(r.Context(), id)
+			if e != nil {
+				writeError(w, 409, "书目已变更，请刷新")
+				return
+			}
+			b.Available = true
+		}
+	}
+	s.coverStatus(b)
 	writeJSON(w, http.StatusOK, bookDetail{Book: b, Chapters: b.Spine, TOC: b.TOC})
 }
 
@@ -78,6 +92,13 @@ func (s *Server) handleGetBook(w http.ResponseWriter, r *http.Request) {
 
 type addBookReq struct {
 	Path string `json:"path"`
+}
+
+func revision(info os.FileInfo) string {
+	return strconv.FormatUint(uint64(info.ModTime().UnixNano()), 36) + "-" + strconv.FormatInt(info.Size(), 36)
+}
+func changed(info os.FileInfo, mtime, size int64, rev string) bool {
+	return info.ModTime().Unix() != mtime || info.Size() != size || (rev != "" && rev != revision(info))
 }
 
 // addByPath 解析并登记一本 EPUB，返回书籍与是否已存在。
@@ -92,19 +113,25 @@ func (s *Server) addByPath(r *http.Request, rawPath string, withCover bool) (*st
 	if err != nil {
 		return nil, false, fmt.Errorf("文件不存在或无法访问: %s", p)
 	}
-	if info.IsDir() {
-		return nil, false, fmt.Errorf("这是一个目录，不是 EPUB 文件: %s", p)
+	if !info.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("请选择普通 EPUB 文件: %s", p)
 	}
 	if !strings.EqualFold(filepath.Ext(p), ".epub") {
 		return nil, false, fmt.Errorf("仅支持 .epub 文件: %s", p)
 	}
 
 	key := store.PathKey(p)
-	existed := false
-	if old, err := s.store.GetByPathKey(r.Context(), key); err == nil {
-		existed = true
-		if old.MTime == info.ModTime().Unix() && old.Size == info.Size() {
+	old, err := s.store.GetByPathKey(r.Context(), key)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, false, err
+	}
+	existed := old != nil
+	if existed {
+		if !changed(info, old.MTime, old.Size, old.Revision) {
 			old.Available = true
+			if withCover {
+				s.coverStatus(old)
+			}
 			return old, true, nil // 未改动，直接用库中记录
 		}
 	}
@@ -115,6 +142,7 @@ func (s *Server) addByPath(r *http.Request, rawPath string, withCover bool) (*st
 	}
 	rec := &store.Book{
 		Path:         p,
+		Revision:     revision(info),
 		PathKey:      key,
 		Title:        parsed.Title,
 		Author:       parsed.Author,
@@ -134,20 +162,17 @@ func (s *Server) addByPath(r *http.Request, rawPath string, withCover bool) (*st
 	if err != nil {
 		return nil, false, fmt.Errorf("保存书籍记录失败: %w", err)
 	}
-	saved, err := s.store.Get(r.Context(), id)
-	if err != nil {
-		return nil, false, err
+	rec.ID = id
+	if existed {
+		rec.OpenedAt, rec.AddedAt, rec.Chapter, rec.Offset, rec.Percent, rec.Finished, rec.ProgressTitle = old.OpenedAt, old.AddedAt, old.Chapter, old.Offset, old.Percent, old.Finished, old.ProgressTitle
+		s.cache.removeBook(id)
+		s.dropCover(id, old.Revision)
 	}
-	saved.Available = true
 	if withCover {
-		// 单本导入时同步生成，用户加完立刻能在书架上看到封面。
-		// 这本书若原本没有封面，旧图也要清掉，避免换书后还挂着上一张。
-		if !s.buildCover(id, p) {
-			s.dropCover(id)
-		}
-		saved.HasCover = s.hasCover(id)
+		s.buildCover(id, rec.Revision, p)
+		s.coverStatus(rec)
 	}
-	return saved, existed, nil
+	return rec, existed, nil
 }
 
 func (s *Server) handleAddBook(w http.ResponseWriter, r *http.Request) {
@@ -175,10 +200,11 @@ type scanReq struct {
 }
 
 type scanResult struct {
-	Added   int      `json:"added"`
-	Existed int      `json:"existed"`
-	Failed  []string `json:"failed"`
-	Found   int      `json:"found"`
+	Added     int      `json:"added"`
+	Existed   int      `json:"existed"`
+	Failed    []string `json:"failed"`
+	Found     int      `json:"found"`
+	Truncated bool     `json:"truncated"`
 }
 
 func (s *Server) handleScanDir(w http.ResponseWriter, r *http.Request) {
@@ -198,10 +224,23 @@ func (s *Server) handleScanDir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.scanMu.TryLock() {
+		writeError(w, 409, "已有扫描在运行")
+		return
+	}
+	defer s.scanMu.Unlock()
 	var files []string
+	var truncated bool
+	var failed = []string{}
 	rootDepth := strings.Count(filepath.Clean(dir), string(os.PathSeparator))
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if r.Context().Err() != nil {
+			return fs.SkipAll
+		}
 		if err != nil {
+			if len(failed) < 100 {
+				failed = append(failed, err.Error())
+			}
 			return nil
 		}
 		if d.IsDir() {
@@ -218,16 +257,20 @@ func (s *Server) handleScanDir(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 		if strings.EqualFold(filepath.Ext(p), ".epub") {
-			files = append(files, p)
 			if len(files) >= 2000 {
+				truncated = true
 				return fs.SkipAll
 			}
+			files = append(files, p)
 		}
 		return nil
 	})
 
-	res := scanResult{Failed: []string{}, Found: len(files)}
+	res := scanResult{Failed: failed, Found: len(files), Truncated: truncated}
 	for _, f := range files {
+		if r.Context().Err() != nil {
+			return
+		}
 		_, existed, err := s.addByPath(r, f, false)
 		if err != nil {
 			res.Failed = append(res.Failed, fmt.Sprintf("%s：%v", filepath.Base(f), err))
@@ -249,6 +292,7 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	source, _ := s.store.Source(r.Context(), id)
 	if err := s.store.Delete(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "书籍不存在")
@@ -257,8 +301,8 @@ func (s *Server) handleDeleteBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.dropCover(id)
-	s.cache.flush()
+	s.dropCover(id, source.Revision)
+	s.cache.removeBook(id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -281,15 +325,24 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "单次最多删除 5000 本")
 		return
 	}
+	sources, err := s.store.Sources(r.Context())
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	revs := make(map[int64]string, len(sources))
+	for _, b := range sources {
+		revs[b.ID] = b.Revision
+	}
 	n, err := s.store.DeleteMany(r.Context(), req.IDs)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	for _, id := range req.IDs {
-		s.dropCover(id)
+		s.dropCover(id, revs[id])
+		s.cache.removeBook(id)
 	}
-	s.cache.flush()
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": n})
 }
 
@@ -299,7 +352,7 @@ func (s *Server) handleRefreshBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	b, err := s.store.Get(r.Context(), id)
+	b, err := s.store.Source(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "书籍不存在")
 		return
@@ -309,100 +362,133 @@ func (s *Server) handleRefreshBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.cache.flush()
 	writeJSON(w, http.StatusOK, map[string]any{"book": book})
 }
 
 func (s *Server) handleRefreshAll(w http.ResponseWriter, r *http.Request) {
-	books, err := s.store.List(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+	if !s.scanMu.TryLock() {
+		writeError(w, 409, "已有扫描在运行")
 		return
 	}
-	updated, missing := 0, []string{}
+	defer s.scanMu.Unlock()
+	books, err := s.store.Sources(r.Context())
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	updated := 0
+	missing, failed := []string{}, []string{}
 	for _, b := range books {
-		info, statErr := os.Stat(b.Path)
-		if statErr != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		info, e := os.Stat(b.Path)
+		if e != nil {
 			missing = append(missing, b.Path)
 			continue
 		}
-		if info.ModTime().Unix() == b.MTime && info.Size() == b.Size {
+		if !changed(info, b.MTime, b.Size, b.Revision) {
 			continue
 		}
-		if _, _, err := s.addByPath(r, b.Path, false); err == nil {
+		if _, _, err := s.addByPath(r, b.Path, false); err != nil {
+			failed = append(failed, filepath.Base(b.Path)+"："+err.Error())
+		} else {
 			updated++
 		}
 	}
-	s.cache.flush()
-	s.backfillCovers()
-	writeJSON(w, http.StatusOK, map[string]any{"updated": updated, "missing": missing})
+	if updated > 0 {
+		s.backfillCovers()
+	}
+	writeJSON(w, 200, map[string]any{"updated": updated, "missing": missing, "failed": failed})
 }
-
-// ---------------------------------------------------------------- 正文
 
 func (s *Server) handleChapter(w http.ResponseWriter, r *http.Request) {
 	id, err := parseID(r, "id")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, 400, err.Error())
 		return
 	}
-	b, err := s.store.Get(r.Context(), id)
+	b, err := s.store.Source(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "书籍不存在")
+		writeError(w, 404, "书籍不存在")
 		return
 	}
-	idx, _ := strconv.Atoi(r.URL.Query().Get("index"))
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(b.Spine) {
-		writeError(w, http.StatusBadRequest, "章节超出范围")
+	q := r.URL.Query()
+	idx, e := strconv.Atoi(q.Get("index"))
+	if (e != nil && q.Has("index")) || idx < 0 || idx >= b.ChapterCount {
+		writeError(w, 400, "章节超出范围")
 		return
 	}
-	if _, err := os.Stat(b.Path); err != nil {
-		writeError(w, http.StatusNotFound, "EPUB 文件已不存在: "+b.Path)
+	info, e := os.Stat(b.Path)
+	if e != nil {
+		writeError(w, 404, "EPUB 文件已不存在")
 		return
 	}
-
-	key := fmt.Sprintf("%d:%d:%d", b.ID, b.MTime, idx)
-	content, ok := s.cache.get(key)
-	if !ok {
-		content, err = epub.ReadChapter(b.Path, b.Spine[idx].Href)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "解析章节失败: "+err.Error())
+	if changed(info, b.MTime, b.Size, b.Revision) {
+		writeError(w, 409, "文件已经更新，请重新打开本书")
+		return
+	}
+	rich := q.Get("layout") == "original"
+	key := fmt.Sprintf("%d:%s:%d:%t", id, revision(info), idx, rich)
+	if buf, hit := s.cache.get(key); hit {
+		writeJSONBytes(w, 200, buf)
+		return
+	}
+	if rich {
+		select {
+		case s.formatSlots <- struct{}{}:
+			defer func() { <-s.formatSlots }()
+		case <-r.Context().Done():
 			return
 		}
-		s.cache.put(key, content, estimateSize(content))
+		if buf, hit := s.cache.get(key); hit {
+			writeJSONBytes(w, 200, buf)
+			return
+		}
 	}
-
-	title := b.Spine[idx].Title
-	if title == "" {
-		title = content.Title
+	spine, err := s.store.Spine(r.Context(), id, b.Revision)
+	if err != nil || idx >= len(spine) {
+		writeError(w, 409, "章节索引已改变，请重新打开本书")
+		return
 	}
-	if title == "" {
-		title = fmt.Sprintf("第 %d 节", idx+1)
-	}
-	resp := chapterResp{
-		BookID:       b.ID,
-		Index:        idx,
-		Title:        title,
-		ChapterCount: len(b.Spine),
-		Prev:         idx - 1,
-		Next:         idx + 1,
-		Blocks:       content.Blocks,
-	}
-	if resp.Next >= len(b.Spine) {
+	resp := chapterResp{BookID: id, Index: idx, ChapterCount: len(spine), Prev: idx - 1, Next: idx + 1, Title: spine[idx].Title, Blocks: []epub.Block{}}
+	if resp.Next >= len(spine) {
 		resp.Next = -1
 	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func estimateSize(c *epub.ChapterContent) int {
-	n := 128
-	for _, b := range c.Blocks {
-		n += len(b.Text) + 16 + len(b.Type)
+	if rich {
+		base := fmt.Sprintf("/api/books/%d/asset?v=%s&path=", id, revision(info))
+		resp.Original, err = epub.ReadOriginal(b.Path, spine, idx, base)
+		if err == nil && resp.Title == "" {
+			resp.Title = resp.Original.Title
+		}
+	} else {
+		var content *epub.ChapterContent
+		content, err = epub.ReadChapter(b.Path, spine[idx].Href)
+		if err == nil {
+			resp.Blocks = content.Blocks
+			if resp.Title == "" {
+				resp.Title = content.Title
+			}
+		}
 	}
-	return n
+	if err != nil {
+		writeError(w, 422, "解析章节失败: "+err.Error())
+		return
+	}
+	if resp.Title == "" {
+		resp.Generated = true
+		resp.Title = fmt.Sprintf("第 %d 节", idx+1)
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	buf, err := json.Marshal(resp)
+	if err != nil {
+		writeError(w, 500, "编码失败")
+		return
+	}
+	s.cache.put(key, buf)
+	writeJSONBytes(w, 200, buf)
 }
 
 type progressReq struct {
@@ -424,25 +510,15 @@ func (s *Server) handleSaveProgress(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "请求参数错误")
 		return
 	}
-	if req.Chapter < 0 {
-		req.Chapter = 0
+	if !s.validPosition(w, r, id, req.Chapter, req.Offset, req.Percent) {
+		return
 	}
-	if req.Offset < 0 {
-		req.Offset = 0
-	}
-	if req.Offset > 1 {
-		req.Offset = 1
-	}
-	if req.Percent < 0 {
-		req.Percent = 0
-	}
-	if req.Percent > 1 {
-		req.Percent = 1
-	}
-	if len(req.Title) > 200 {
-		req.Title = req.Title[:200]
-	}
+	req.Title = truncate(req.Title, 200)
 	if err := s.store.SaveProgress(r.Context(), id, req.Chapter, req.Offset, req.Percent, req.Title, req.Finished); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, 404, "书籍不存在")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -482,6 +558,9 @@ func (s *Server) handleAddBookmark(w http.ResponseWriter, r *http.Request) {
 	var req bookmarkReq
 	if err := decodeBody(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "请求参数错误")
+		return
+	}
+	if !s.validPosition(w, r, id, req.Chapter, req.Offset, req.Percent) {
 		return
 	}
 	bm := &store.Bookmark{
@@ -556,4 +635,17 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return string(rs[:n])
+}
+
+func (s *Server) validPosition(w http.ResponseWriter, r *http.Request, id int64, ch int, offset, percent float64) bool {
+	b, err := s.store.Source(r.Context(), id)
+	if err != nil {
+		writeError(w, 404, "书籍不存在")
+		return false
+	}
+	if ch < 0 || ch >= b.ChapterCount || offset < 0 || offset > 1 || percent < 0 || percent > 1 {
+		writeError(w, 400, "阅读位置超出范围")
+		return false
+	}
+	return true
 }

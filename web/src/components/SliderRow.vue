@@ -40,6 +40,7 @@ function onInput(e: Event) {
     <input
       class="ui-range"
       type="range"
+      :aria-label="label"
       :min="min"
       :max="max"
       :step="step"

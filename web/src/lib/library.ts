@@ -1,11 +1,11 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, shallowRef } from 'vue'
 import { api, type Book } from './api'
 
-export const books = ref<Book[]>([])
+export const books = shallowRef<Book[]>([])
 export const loading = ref(false)
 export const error = ref('')
 export const query = ref('')
-export const filter = ref<'all' | 'reading' | 'finished'>('all')
+export const filter = ref<'all' | 'reading' | 'finished' | 'unread'>('all')
 export const stats = ref({ total: 0, reading: 0, finished: 0, bookmarks: 0 })
 export const mem = ref<{ heapAllocMB?: number; goroutines?: number }>({})
 
@@ -24,32 +24,34 @@ export const sortKey = ref<SortKey>('recent')
 
 const collator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' })
 
+let loadVersion = 0
 export async function loadBooks() {
+  const version = ++loadVersion
   loading.value = true
   error.value = ''
   try {
-    const { books: list } = await api.listBooks()
+    const [{ books: list }, s] = await Promise.all([api.listBooks(), api.stats()])
+    if (version !== loadVersion) return
     books.value = list
-    const s = await api.stats()
     stats.value = s.stats as typeof stats.value
     mem.value = s.memory
   } catch (e) {
+    if (version !== loadVersion) return
     error.value = e instanceof Error ? e.message : String(e)
   } finally {
-    loading.value = false
+    if (version === loadVersion) loading.value = false
   }
 }
 
 export const filteredBooks = computed(() => {
   const q = query.value.trim().toLowerCase()
   return books.value.filter((b) => {
-    if (filter.value === 'reading' && b.finished) return false
+    if (filter.value === 'reading' && (b.finished || !b.openedAt)) return false
+    if (filter.value === 'unread' && (b.finished || b.openedAt)) return false
     if (filter.value === 'finished' && !b.finished) return false
     if (!q) return true
     return (
-      b.title.toLowerCase().includes(q) ||
-      b.author.toLowerCase().includes(q) ||
-      b.path.toLowerCase().includes(q)
+      b.title.toLowerCase().includes(q) || b.author.toLowerCase().includes(q) || b.path.toLowerCase().includes(q)
     )
   })
 })
@@ -66,8 +68,7 @@ export const sortedBooks = computed(() => {
     case 'author':
       list.sort(
         (a, b) =>
-          collator.compare(a.author || '未知作者', b.author || '未知作者') ||
-          collator.compare(a.title, b.title),
+          collator.compare(a.author || '未知作者', b.author || '未知作者') || collator.compare(a.title, b.title),
       )
       break
     default:
@@ -102,9 +103,7 @@ export const pagedBooks = computed(() => {
   return sortedBooks.value.slice(start, start + pageSize.value)
 })
 
-export const rangeStart = computed(() =>
-  totalCount.value === 0 ? 0 : (page.value - 1) * pageSize.value + 1,
-)
+export const rangeStart = computed(() => (totalCount.value === 0 ? 0 : (page.value - 1) * pageSize.value + 1))
 export const rangeEnd = computed(() => Math.min(page.value * pageSize.value, totalCount.value))
 
 // 页码：首尾页常驻，中间用省略号
@@ -170,8 +169,9 @@ export function clearSelection() {
 export async function deleteSelected(): Promise<number> {
   const ids = [...selected]
   if (!ids.length) return 0
+  const snapshot = new Set(ids)
   const res = await api.batchDelete(ids)
-  books.value = books.value.filter((b) => !selected.has(b.id))
+  books.value = books.value.filter((b) => !snapshot.has(b.id))
   selected.clear()
   selecting.value = false
   clampPage()
@@ -182,9 +182,7 @@ export async function deleteSelected(): Promise<number> {
 
 // 最近在读的一本（用于「继续阅读」）
 export const continueBook = computed<Book | null>(() => {
-  const list = books.value.filter((b) => b.openedAt > 0 && !b.finished && b.available)
-  if (!list.length) return null
-  return list[0]
+  return books.value.find((b) => b.openedAt > 0 && !b.finished && b.available) ?? null
 })
 
 export async function removeBook(id: number) {

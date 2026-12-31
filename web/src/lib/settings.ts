@@ -17,6 +17,7 @@ export const DEFAULTS: ReaderSettings = {
   theme: 'paper',
   bgColor: '',
   textColor: '',
+  paged: true,
   showRuler: true,
   chapterTitle: true,
 }
@@ -48,7 +49,7 @@ function bool(v: unknown, fallback: boolean): boolean {
 }
 
 function color(v: unknown): string {
-  return typeof v === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(v.trim()) ? v.trim() : ''
+  return typeof v === 'string' && /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(v.trim()) ? v.trim() : ''
 }
 
 // sanitize 把任意来源（历史版本、手改、导入文件）收敛成合法设置
@@ -58,19 +59,20 @@ export function sanitize(input: unknown): ReaderSettings {
   const theme = String(src.theme)
   return {
     fontFamily: font || DEFAULTS.fontFamily,
-    fontSize: num(src.fontSize, 12, 42, DEFAULTS.fontSize),
+    fontSize: num(src.fontSize, 12, 40, DEFAULTS.fontSize),
     fontWeight: src.fontWeight === 500 ? 500 : 400,
-    lineHeight: num(src.lineHeight, 1, 3.2, DEFAULTS.lineHeight),
-    paragraphSpacing: num(src.paragraphSpacing, 0, 3, DEFAULTS.paragraphSpacing),
+    lineHeight: num(src.lineHeight, 1.2, 3, DEFAULTS.lineHeight),
+    paragraphSpacing: num(src.paragraphSpacing, 0, 2.5, DEFAULTS.paragraphSpacing),
     textIndent: num(src.textIndent, 0, 4, DEFAULTS.textIndent),
-    letterSpacing: num(src.letterSpacing, -0.1, 1, DEFAULTS.letterSpacing),
+    letterSpacing: num(src.letterSpacing, -0.05, 0.3, DEFAULTS.letterSpacing),
     textAlign: src.textAlign === 'left' ? 'left' : 'justify',
-    pageMargin: num(src.pageMargin, 0, 240, DEFAULTS.pageMargin),
-    pageMarginTop: num(src.pageMarginTop, 0, 240, DEFAULTS.pageMarginTop),
-    maxWidth: num(src.maxWidth, 420, 1600, DEFAULTS.maxWidth),
+    pageMargin: num(src.pageMargin, 0, 180, DEFAULTS.pageMargin),
+    pageMarginTop: num(src.pageMarginTop, 0, 180, DEFAULTS.pageMarginTop),
+    maxWidth: num(src.maxWidth, 420, 1400, DEFAULTS.maxWidth),
     theme: THEME_KEYS.includes(theme) ? theme : DEFAULTS.theme,
     bgColor: color(src.bgColor),
     textColor: color(src.textColor),
+    paged: bool(src.paged, DEFAULTS.paged),
     showRuler: bool(src.showRuler, DEFAULTS.showRuler),
     chapterTitle: bool(src.chapterTitle, DEFAULTS.chapterTitle),
   }
@@ -117,7 +119,8 @@ export function exportSettingsJSON(): string {
 export function importSettingsJSON(text: string): { ok: boolean; error?: string } {
   try {
     const raw = JSON.parse(text)
-    if (!raw || typeof raw !== 'object') return { ok: false, error: '文件内容不是有效的设置对象' }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Object.keys(DEFAULTS).some((key) => key in raw))
+      return { ok: false, error: '文件内容不是有效的设置对象' }
     patchSettings(sanitize(raw))
     return { ok: true }
   } catch (e) {

@@ -1,18 +1,12 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import ui from '@nuxt/ui/vite'
+import tailwindcss from '@tailwindcss/vite'
 
 export default defineConfig({
-  plugins: [vue(), ui()],
+  plugins: [vue(), tailwindcss()],
   server: {
     port: 5173,
-    proxy: {
-      '/api': 'http://127.0.0.1:8420',
-    },
+    proxy: { '/api': { target: 'http://127.0.0.1:8420' } },
   },
-  build: {
-    outDir: 'dist',
-    emptyOutDir: true,
-    chunkSizeWarningLimit: 1500,
-  },
+  build: { outDir: 'dist', emptyOutDir: true },
 })

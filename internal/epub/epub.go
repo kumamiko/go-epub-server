@@ -60,10 +60,11 @@ type Book struct {
 
 // Block 正文段落
 type Block struct {
-	Type   string `json:"t"`
-	Text   string `json:"x"`
-	Anchor string `json:"a,omitempty"`   // 原文中的 id/name，用于目录锚点定位
-	Src    string `json:"src,omitempty"` // 仅 Type=img 时有效：图片在 zip 内的路径
+	Type    string   `json:"t"`
+	Text    string   `json:"x"`
+	Anchor  string   `json:"a,omitempty"`       // 原文中的 id/name，用于目录锚点定位
+	Aliases []string `json:"aliases,omitempty"` // 同一块上的其他锚点（容器或行内标记）
+	Src     string   `json:"src,omitempty"`     // 仅 Type=img 时有效：图片在 zip 内的路径
 }
 
 // ChapterContent 章节正文
@@ -225,9 +226,12 @@ func ReadChapter(filePath, href string) (*ChapterContent, error) {
 	}
 	defer zr.Close()
 
-	f := entryMap(zr.File)[href]
+	f := Lookup(zr.File, href)
 	if f == nil {
 		return nil, fmt.Errorf("章节不存在: %s", href)
+	}
+	if f.UncompressedSize64 > maxChapterSize {
+		return nil, fmt.Errorf("单章超过 8 MiB，请拆分后再读")
 	}
 	rc, err := f.Open()
 	if err != nil {
@@ -244,6 +248,26 @@ func ReadChapter(filePath, href string) (*ChapterContent, error) {
 }
 
 // ---------------------------------------------------------------- zip helpers
+
+// 单项查找无需分配整个 ZIP 的索引。
+func Lookup(files []*zip.File, name string) *zip.File {
+	for _, f := range files {
+		if f.Name == name {
+			return f
+		}
+	}
+	for _, f := range files {
+		if strings.EqualFold(f.Name, name) {
+			return f
+		}
+		if strings.Contains(f.Name, "%") {
+			if u, e := url.PathUnescape(f.Name); e == nil && u == name {
+				return f
+			}
+		}
+	}
+	return nil
+}
 
 func entryMap(files []*zip.File) map[string]*zip.File {
 	m := make(map[string]*zip.File, len(files))
@@ -262,6 +286,9 @@ func entryMap(files []*zip.File) map[string]*zip.File {
 }
 
 func readEntry(f *zip.File, limit int64) ([]byte, error) {
+	if f.UncompressedSize64 > uint64(limit) {
+		return nil, fmt.Errorf("文件过大: %s", f.Name)
+	}
 	rc, err := f.Open()
 	if err != nil {
 		return nil, err
@@ -438,7 +465,7 @@ func parseNavDoc(b []byte, baseDir string) []rawToc {
 			}
 			for _, a := range n.Attr {
 				v := strings.ToLower(a.Val)
-				if (a.Key == "type" && strings.Contains(v, "toc")) || (a.Key == "role" && v == "doc-toc") {
+				if ((a.Key == "type" || a.Key == "epub:type") && strings.Contains(v, "toc")) || (a.Key == "role" && v == "doc-toc") {
 					if nav == nil {
 						nav = n
 					}
@@ -583,6 +610,9 @@ func normalizeHref(href string) (string, string) {
 	}
 	if u, err := url.PathUnescape(href); err == nil {
 		href = u
+	}
+	if decoded, e := url.PathUnescape(frag); e == nil {
+		frag = decoded
 	}
 	return href, frag
 }

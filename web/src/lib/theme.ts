@@ -12,7 +12,7 @@ export interface ReadingTheme {
 
 // 阅读主题：覆盖常见纸质/屏幕阅读场景
 export const THEMES: ReadingTheme[] = [
-  { key: 'paper', name: '纸白', bg: '#f8f4ea', fg: '#2a2620', soft: '#8a7f6d', line: 'rgba(42,38,32,.12)' },
+  { key: 'paper', name: '纸白', bg: '#fbfaf6', fg: '#2a2620', soft: '#8a7f6d', line: 'rgba(42,38,32,.12)' },
   { key: 'sepia', name: '羊皮', bg: '#f0e2c8', fg: '#4a3826', soft: '#8d7351', line: 'rgba(74,56,38,.14)' },
   { key: 'green', name: '护眼', bg: '#dfe9d8', fg: '#2e3a2b', soft: '#6c7a64', line: 'rgba(46,58,43,.14)' },
   { key: 'gray', name: '素灰', bg: '#e8e7e3', fg: '#2c2b28', soft: '#77746c', line: 'rgba(44,43,40,.12)' },
@@ -153,9 +153,12 @@ export function fontOf(key: string): FontOption {
 }
 
 // isFontAvailable 用 canvas 实测宽度判断字体是否存在于当前设备
+let detectCanvas: CanvasRenderingContext2D | null = null
+const knownFonts = new Map<string, boolean>()
 export function isFontAvailable(name: string): boolean {
+  if (knownFonts.has(name)) return knownFonts.get(name)!
   try {
-    const ctx = document.createElement('canvas').getContext('2d')
+    const ctx = detectCanvas ??= document.createElement('canvas').getContext('2d')
     if (!ctx) return false
     const sample = 'mmmmmmmmmmlliWW@中文测试字体'
     const bases = ['monospace', 'serif', 'sans-serif']
@@ -164,7 +167,9 @@ export function isFontAvailable(name: string): boolean {
       return ctx.measureText(sample).width
     }
     const baseWidths = bases.map(widthOf)
-    return bases.some((b, i) => widthOf(`"${name}", ${b}`) !== baseWidths[i])
+    const found = bases.some((b, i) => widthOf(`"${name}", ${b}`) !== baseWidths[i])
+    knownFonts.set(name, found)
+    return found
   } catch {
     return false
   }
@@ -179,6 +184,7 @@ export function readerVars(s: ReaderSettings): Record<string, string> {
     '--r-bg': bg,
     '--r-fg': fg,
     '--r-font': fontOf(s.fontFamily).stack,
+    '--r-weight': String(s.fontWeight),
     '--r-size': `${s.fontSize}px`,
     '--r-lh': String(s.lineHeight),
     '--r-ps': `${s.paragraphSpacing}em`,

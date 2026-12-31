@@ -1,13 +1,13 @@
 @import "tailwindcss";
-@import "@nuxt/ui";
+
 
 /* ============================================================================
-   设计系统 · 暖纸（warm paper）
+   设计系统 · 松绿与纸白
    ----------------------------------------------------------------------------
    一条规则贯穿全站：
      · 控件高度 32px（紧凑 28 / 宽松 38），圆角 8px，字号 12px，1px 细边
      · 卡片圆角 14px，弹窗 16px，徽标/开关全圆
-     · 强调色只有一种：皮革棕；危险只有一种：砖红
+     · 主操作使用松绿，危险操作使用砖红
      · 所有控件读同一组 --c-* 变量，因此书库（浅纸）与阅读器（可深可浅）共用一套皮肤
    ============================================================================ */
 
@@ -26,26 +26,26 @@
   --radius-card: 14px;
 
   --color-ink-950: #0e0d0b;
-  --color-ink-900: #1b1a17;
+  --color-ink-900: #192b29;
   --color-ink-850: #232019;
   --color-ink-800: #2b2823;
-  --color-ink-700: #3d3832;
+  --color-ink-700: #32443f;
   --color-ink-600: #57514a;
-  --color-ink-500: #7a7167;
-  --color-ink-400: #9c9387;
-  --color-ink-300: #c4bbb0;
+  --color-ink-500: #586b66;
+  --color-ink-400: #697974;
+  --color-ink-300: #94a39e;
   --color-ink-200: #ded7cb;
   --color-ink-100: #ece6db;
-  --color-ink-50: #f8f3ea;
+  --color-ink-50: #f0f3ef;
 
-  --color-leather-50: #faf3ec;
+  --color-leather-50: #e6f1ec;
   --color-leather-100: #f0e0cf;
   --color-leather-200: #e2c3a4;
   --color-leather-300: #d0a175;
   --color-leather-400: #b97f4c;
-  --color-leather-500: #9d6234;
-  --color-leather-600: #85502a;
-  --color-leather-700: #6b3f22;
+  --color-leather-500: #236b5c;
+  --color-leather-600: #1e675a;
+  --color-leather-700: #154f44;
   --color-leather-800: #4f2f1b;
   --color-leather-900: #3a2314;
 }
@@ -58,31 +58,31 @@
   --ui-radius: 0.5rem;
 
   /* 纸面 */
-  --app-bg: #f4efe6;
-  --app-surface: #fffdf9;
-  --app-surface-2: #f8f3ea;
-  --app-ink: #1b1a17;
-  --app-ink-2: #3d3832;
-  --app-muted: #7a7167;
-  --app-subtle: #9c9387;
-  --app-faint: #c4bbb0;
+  --app-bg: #f6f7f5;
+  --app-surface: #ffffff;
+  --app-surface-2: #f0f3ef;
+  --app-ink: #192b29;
+  --app-ink-2: #32443f;
+  --app-muted: #586b66;
+  --app-subtle: #697974;
+  --app-faint: #94a39e;
   --app-line: rgba(27, 26, 23, 0.085);
   --app-line-strong: rgba(27, 26, 23, 0.15);
 
   /* 强调 / 危险 */
-  --app-accent: #85502a;
-  --app-accent-hover: #6b3f22;
-  --app-accent-ink: #fffdf9;
-  --app-accent-soft: #faf3ec;
-  --app-accent-line: #ddba95;
+  --app-accent: #1e675a;
+  --app-accent-hover: #154f44;
+  --app-accent-ink: #ffffff;
+  --app-accent-soft: #e6f1ec;
+  --app-accent-line: #9ac8b8;
 
   /* 尺度 */
-  --ctl-h: 32px;
-  --ctl-h-sm: 28px;
-  --ctl-h-lg: 38px;
+  --ctl-h: 36px;
+  --ctl-h-sm: 32px;
+  --ctl-h-lg: 40px;
   --fs-tiny: 10px;
   --fs-xs: 11px;
-  --fs-sm: 12px;
+  --fs-sm: 13px;
   --fs-base: 13px;
 
   /* 高程 */
@@ -786,11 +786,11 @@ input[type="color"]::-moz-color-swatch {
   --c-surface: color-mix(in srgb, var(--r-bg) 94%, var(--r-fg) 6%);
   --c-surface-2: color-mix(in srgb, var(--r-bg) 90%, var(--r-fg) 10%);
   --c-hover: color-mix(in srgb, var(--r-fg) 8%, transparent);
-  --c-accent: #9d6234;
-  --c-accent-hover: #85502a;
-  --c-accent-ink: #fffdf9;
-  --c-accent-soft: color-mix(in srgb, #9d6234 12%, transparent);
-  --c-accent-line: color-mix(in srgb, #9d6234 36%, transparent);
+  --c-accent: #236b5c;
+  --c-accent-hover: #1e675a;
+  --c-accent-ink: #ffffff;
+  --c-accent-soft: color-mix(in srgb, #236b5c 12%, transparent);
+  --c-accent-line: color-mix(in srgb, #236b5c 36%, transparent);
   --c-danger: #b42318;
   --c-danger-soft: color-mix(in srgb, #b42318 12%, transparent);
   --ring: 0 0 0 3px color-mix(in srgb, var(--c-accent) 26%, transparent);
@@ -798,7 +798,7 @@ input[type="color"]::-moz-color-swatch {
 .r-scope.is-dark {
   --c-accent: #d0a175;
   --c-accent-hover: #e0b48a;
-  --c-accent-ink: #1b1a17;
+  --c-accent-ink: #192b29;
   --c-accent-soft: color-mix(in srgb, #d0a175 16%, transparent);
   --c-accent-line: color-mix(in srgb, #d0a175 38%, transparent);
   --c-danger: #e5756a;
@@ -807,7 +807,7 @@ input[type="color"]::-moz-color-swatch {
 }
 /* 深色面板皮肤：继续阅读 hero、多选浮条 */
 .on-dark {
-  --c-fg: #fffdf9;
+  --c-fg: #ffffff;
   --c-fg-2: rgba(255, 253, 249, 0.9);
   --c-muted: rgba(255, 253, 249, 0.66);
   --c-subtle: rgba(255, 253, 249, 0.5);
@@ -1061,6 +1061,7 @@ input[type="color"]::-moz-color-swatch {
 
 .reader-body {
   font-family: var(--r-font);
+  font-weight: var(--r-weight,400);
   color: var(--r-fg);
 }
 
@@ -1078,6 +1079,7 @@ input[type="color"]::-moz-color-swatch {
 .reader-body .blk-quote,
 .reader-body .blk-pre {
   text-indent: var(--r-indent);
+  white-space: pre-line;
 }
 
 .reader-body .blk-li {
@@ -1216,7 +1218,7 @@ input[type="range"].ui-range::-webkit-slider-thumb {
   height: 15px;
   margin-top: -5.5px;
   border-radius: 999px;
-  background: var(--c-surface, #fffdf9);
+  background: var(--c-surface, #ffffff);
   border: 1.5px solid var(--range-fill, var(--c-accent));
   box-shadow: 0 1px 4px rgba(27, 26, 23, 0.22);
   transition: transform 0.15s ease;
@@ -1238,6 +1240,6 @@ input[type="range"].ui-range::-moz-range-thumb {
   width: 14px;
   height: 14px;
   border-radius: 999px;
-  background: var(--c-surface, #fffdf9);
+  background: var(--c-surface, #ffffff);
   border: 1.5px solid var(--range-fill, var(--c-accent));
 }

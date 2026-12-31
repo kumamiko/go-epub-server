@@ -2,13 +2,13 @@ package server
 
 import (
 	"container/list"
+	"strconv"
+	"strings"
 	"sync"
-
-	"go-epub/internal/epub"
 )
 
 // chapterCache 章节正文 LRU 缓存。
-// 章节纯文本体积小（通常 10~40KB），限制总字节数即可把常驻内存压到可控范围。
+// 缓存可直接发送的 JSON，按底层切片容量、键名和估算的节点开销计费。
 type chapterCache struct {
 	mu      sync.Mutex
 	order   *list.List
@@ -19,7 +19,7 @@ type chapterCache struct {
 
 type cacheEntry struct {
 	key  string
-	data *epub.ChapterContent
+	data []byte
 	size int
 }
 
@@ -31,7 +31,7 @@ func newChapterCache(maxSize int) *chapterCache {
 	}
 }
 
-func (c *chapterCache) get(key string) (*epub.ChapterContent, bool) {
+func (c *chapterCache) get(key string) ([]byte, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	el, ok := c.items[key]
@@ -42,7 +42,8 @@ func (c *chapterCache) get(key string) (*epub.ChapterContent, bool) {
 	return el.Value.(*cacheEntry).data, true
 }
 
-func (c *chapterCache) put(key string, data *epub.ChapterContent, size int) {
+func (c *chapterCache) put(key string, data []byte) {
+	size := len(key) + cap(data) + 128
 	if c.maxSize <= 0 || size > c.maxSize/2 {
 		return
 	}
@@ -67,10 +68,15 @@ func (c *chapterCache) put(key string, data *epub.ChapterContent, size int) {
 	}
 }
 
-func (c *chapterCache) flush() {
+func (c *chapterCache) removeBook(id int64) {
+	prefix := strconv.FormatInt(id, 10) + ":"
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.order.Init()
-	c.items = make(map[string]*list.Element, 32)
-	c.size = 0
+	for key, el := range c.items {
+		if strings.HasPrefix(key, prefix) {
+			c.size -= el.Value.(*cacheEntry).size
+			c.order.Remove(el)
+			delete(c.items, key)
+		}
+	}
 }

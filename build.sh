@@ -3,17 +3,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.10.0}"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
 BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 OUT="dist"
 
 LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildAt=${BUILT}"
 
-echo "==> 构建前端 (Vite + Nuxt UI)"
+echo "==> 构建前端 (Vite + Vue)"
 pushd web >/dev/null
 if [ ! -d node_modules ]; then
-  npm ci --no-audit --no-fund 2>/dev/null || npm install --no-audit --no-fund
+  npm ci --no-audit --no-fund
 fi
 npm run build
 popd >/dev/null
@@ -31,7 +31,7 @@ for t in "${targets[@]}"; do
   name="go-epub-${os}-${arch}"
   [ "$os" = "windows" ] && name="${name}.exe"
   echo "    - ${name}"
-  CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "${OUT}/${name}" .
+  CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -buildvcs=false -trimpath -ldflags "$LDFLAGS" -o "${OUT}/${name}" .
 done
 
 echo

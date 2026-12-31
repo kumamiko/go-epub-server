@@ -3,6 +3,7 @@ module go-epub
 go 1.26.0
 
 require (
+	github.com/tdewolff/parse/v2 v2.8.4
 	golang.org/x/image v0.47.0
 	golang.org/x/net v0.61.0
 	golang.org/x/text v0.43.0

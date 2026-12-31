@@ -1,0 +1,232 @@
+.app-dialog {
+  margin: auto;
+  width: calc(100% - 28px);
+  max-height: 90dvh;
+  padding: 0;
+  color: var(--app-ink);
+  background: var(--app-surface);
+  border: none;
+  border-radius: 18px;
+  overflow: auto;
+  box-shadow: 0 22px 80px #0f272840;
+}
+.app-dialog::backdrop {
+  background: #11242164;
+  backdrop-filter: blur(3px);
+}
+body:has(dialog[open]) {
+  overflow: hidden;
+}
+.notice {
+  position: fixed;
+  inset: auto 0 max(26px, env(safe-area-inset-bottom));
+  margin: auto;
+  width: fit-content;
+  max-width: min(430px, 92vw);
+  border-radius: 13px;
+  padding: 13px 20px;
+  color: white;
+  background: #194539;
+  box-shadow: 0 8px 36px #172c2540;
+  z-index: 200;
+  overflow-wrap: anywhere;
+}
+.notice.is-error {
+  background: #94352b;
+}
+.notice:empty {
+  display: none;
+}
+.read-bar,
+.read-foot {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  padding: 0 20px;
+  min-height: 58px;
+  border-bottom: 1px solid var(--r-line);
+  color: var(--c-fg);
+}
+.read-bar .ctl-square svg {
+  width: 17px;
+  height: 17px;
+}
+.read-bar .ctl-square[aria-pressed='true'] {
+  color: var(--c-accent);
+  background: var(--c-accent-soft);
+}
+.read-bar .seg {
+  width: 118px;
+}
+.read-bar .seg-item {
+  font-size: 13px;
+}
+.read-foot {
+  min-height: 48px;
+  padding-bottom: env(safe-area-inset-bottom);
+  border-bottom: 0;
+  border-top: 1px solid var(--r-line);
+  font-size: 12px;
+  color: var(--c-muted);
+}
+.read-foot .ui-range {
+  height: 4px;
+}
+.read-scroll:focus-visible {
+  box-shadow: none;
+}
+.reader-body .blk-lead {
+  margin-top: 0;
+  margin-bottom: 1.2em;
+  text-align: left;
+  text-indent: 0;
+  font-size: calc(var(--r-size) + 4px);
+  font-weight: 650;
+  line-height: 1.55;
+}
+.reader-chapter-title {
+  font-size: calc(var(--r-size) + 4px);
+}
+.reader-page .toc-row {
+  padding-block: 7px;
+  border-radius: 8px;
+  line-height: 1.6;
+}
+.reader-page .toc-row.is-active {
+  box-shadow: inset 3px 0 0 var(--c-accent);
+}
+.reader-page .toc-toggle {
+  margin-top: 2px;
+}
+.reader-page .toc-label {
+  text-align: left;
+}
+.r-scope {
+  --c-muted: color-mix(in srgb, var(--r-fg) 72%, transparent);
+  --c-subtle: color-mix(in srgb, var(--r-fg) 62%, transparent);
+}
+@media (max-width: 640px) {
+  .read-bar {
+    min-height: 52px;
+    padding-inline: 8px;
+    gap: 1px;
+  }
+  .read-bar .ctl-square {
+    width: 32px;
+  }
+  .read-bar .ctl-subtle {
+    padding-inline: 8px;
+  }
+  .read-foot {
+    padding-inline: 6px;
+  }
+  .read-foot .ctl {
+    width: 36px;
+    padding-inline: 0;
+  }
+  .read-foot .ctl svg {
+    width: 18px;
+    height: 18px;
+  }
+  .reader-page .reader-inner {
+    padding-top: min(var(--r-mt), 8vw);
+  }
+  .reader-page .toc-row {
+    padding-block: 9px;
+  }
+  .read-foot .ui-range {
+    height: 5px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 原书先在同尺寸的隐藏层内排好，再用新章替换当前内容。 */
+.reading-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.book-frame,
+.read-scroll {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+.book-frame {
+  max-width: var(--r-width);
+  margin: auto;
+  background: var(--r-bg);
+}
+.book-frame.is-staging {
+  opacity: 0;
+  pointer-events: none;
+}
+.chapter-loading {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  font-size: 13px;
+  color: var(--c-muted);
+  opacity: 0;
+  animation: delayed-loading 180ms ease 400ms forwards;
+}
+@keyframes delayed-loading {
+  to {
+    opacity: 1;
+  }
+}
+.read-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.read-scroll::-webkit-scrollbar {
+  display: none;
+}
+.read-scroll.is-paged {
+  overflow: hidden;
+  touch-action: pan-y pinch-zoom;
+}
+.read-scroll.is-paged .reader-inner {
+  height: 100%;
+  padding-block: min(var(--r-mt), 8dvh);
+  container-type: size;
+}
+.is-paged .page-flow {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overflow-anchor: none;
+  column-count: 1;
+  column-gap: 0;
+  column-fill: auto;
+  orphans: 2;
+  widows: 2;
+}
+.is-paged :is(.reader-chapter-title, .blk-lead, .blk-h1, .blk-h2, .blk-h3, .blk-h4, .blk-h5, .blk-h6) {
+  break-after: avoid;
+}
+.is-paged .blk-img {
+  break-inside: avoid;
+}
+.is-paged .blk-img img {
+  max-height: calc(100cqh - 2em);
+}
+@media (max-width: 350px) {
+  .read-foot .page-counter + .ui-range {
+    display: none;
+  }
+}

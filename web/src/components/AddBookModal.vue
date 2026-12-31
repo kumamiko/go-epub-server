@@ -1,5 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { useToast } from '../lib/toast'
+const props = defineProps<{ initial?: 'browse' | 'scan' | 'path' }>()
+function lastPath() {
+  try {
+    return localStorage.getItem('go-epub:lastdir') || ''
+  } catch {
+    return ''
+  }
+}
 import { api, formatSize, type Book, type FsEntry, type FsListing } from '../lib/api'
 import Segmented from './Segmented.vue'
 import AppButton from './AppButton.vue'
@@ -21,7 +30,13 @@ const manualPath = ref('')
 const scanDir = ref('')
 const recursive = ref(true)
 const scanning = ref(false)
-const scanResult = ref<{ added: number; existed: number; failed: string[]; found: number } | null>(null)
+const scanResult = ref<{
+  added: number
+  existed: number
+  failed: string[]
+  found: number
+  truncated: boolean
+} | null>(null)
 
 const tabs = [
   { label: '浏览目录', value: 'browse', icon: 'i-lucide-folder-open' },
@@ -35,7 +50,7 @@ const crumbs = computed(() => {
   const sep = p.includes('\\') ? '\\' : '/'
   const parts = p.split(sep).filter(Boolean)
   const out: { name: string; path: string }[] = []
-  let acc = sep === '/' ? '' : ''
+  let acc = ''
   for (let i = 0; i < parts.length; i++) {
     acc = sep === '/' ? `${acc}/${parts[i]}` : `${acc}${parts[i]}\\`
     out.push({ name: parts[i], path: acc })
@@ -48,7 +63,11 @@ async function loadPath(p: string) {
   errMsg.value = ''
   try {
     listing.value = await api.listFS(p)
-    localStorage.setItem('go-epub:lastdir', listing.value.path)
+    try {
+      localStorage.setItem('go-epub:lastdir', listing.value.path)
+    } catch {
+      /* private mode */
+    }
   } catch (e) {
     errMsg.value = e instanceof Error ? e.message : String(e)
   } finally {
@@ -65,7 +84,7 @@ async function addPath(path: string) {
   adding.value = path
   try {
     const res = await api.addBook(path)
-    addedCount.value++
+    if (!res.existed) addedCount.value++
     toast.add({
       title: res.existed ? '已在书架中' : '已加入书架',
       description: res.book.title,
@@ -99,9 +118,9 @@ async function runScan() {
     scanResult.value = res
     emit('refresh')
     toast.add({
-      title: '扫描完成',
+      title: res.truncated ? '已达到单次扫描上限' : '扫描完成',
       description: `发现 ${res.found} 本，新增 ${res.added} 本，已存在 ${res.existed} 本`,
-      color: res.failed.length ? 'warning' : 'success',
+      color: res.truncated || res.failed.length ? 'warning' : 'success',
       icon: 'i-lucide-circle-check',
     })
   } catch (e) {
@@ -118,18 +137,21 @@ async function runScan() {
 
 watch(open, (v) => {
   if (!v) return
+  tab.value = props.initial || 'browse'
   addedCount.value = 0
   scanResult.value = null
   if (tab.value === 'browse' && !listing.value) {
-    loadPath(localStorage.getItem('go-epub:lastdir') || '')
+    loadPath(lastPath())
   }
-  if (tab.value === 'scan' && !scanDir.value && listing.value?.path) {
+  if (tab.value === 'scan' && !scanDir.value) {
+    scanDir.value = listing.value?.path || lastPath()
+  } else if (tab.value === 'scan' && listing.value?.path) {
     scanDir.value = listing.value.path
   }
 })
 
 watch(tab, (v) => {
-  if (v === 'browse' && !listing.value) loadPath(localStorage.getItem('go-epub:lastdir') || '')
+  if (v === 'browse' && !listing.value && !loading.value) loadPath(lastPath())
   if (v === 'scan' && !scanDir.value && listing.value?.path) scanDir.value = listing.value.path
 })
 </script>
@@ -138,12 +160,17 @@ watch(tab, (v) => {
   <AppModal v-model:open="open" width="max-w-[760px]">
     <div class="sheet-head">
       <div class="min-w-0">
-        <h2 class="sheet-title">添加 EPUB 图书</h2>
+        <h2 id="sheet-title" class="sheet-title">添加 EPUB 图书</h2>
         <p class="sheet-desc">
-          只在数据库中登记文件路径，<span class="text-[var(--app-ink-2)]">不会复制或移动你的 EPUB 文件</span>
+          在本机或服务器选择文件，<span class="text-[var(--app-ink-2)]">不会复制或移动你的 EPUB 文件</span>
         </p>
       </div>
-      <button type="button" class="ctl ctl-ghost ctl-sm ctl-square -mt-0.5 -mr-1" aria-label="关闭" @click="open = false">
+      <button
+        type="button"
+        class="ctl ctl-ghost ctl-sm ctl-square -mt-0.5 -mr-1"
+        aria-label="关闭"
+        @click="open = false"
+      >
         <UIcon name="i-lucide-x" class="size-3.5" />
       </button>
     </div>
@@ -154,7 +181,9 @@ watch(tab, (v) => {
 
     <!-- 浏览目录 -->
     <div v-if="tab === 'browse'" class="px-5 pt-3.5 pb-5">
-      <div class="flex items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--app-line)] bg-[var(--app-surface-2)] p-1">
+      <div
+        class="flex items-center gap-1.5 rounded-[var(--radius-md)] border border-[var(--app-line)] bg-[var(--app-surface-2)] p-1"
+      >
         <AppButton
           variant="ghost"
           size="sm"
@@ -192,8 +221,13 @@ watch(tab, (v) => {
         </button>
       </div>
 
-      <div class="scroll-slim mt-3 h-[318px] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--app-line)]">
-        <div v-if="loading" class="flex h-full items-center justify-center gap-2 text-[12px] text-[var(--app-subtle)]">
+      <div
+        class="scroll-slim mt-3 h-[318px] overflow-y-auto rounded-[var(--radius-md)] border border-[var(--app-line)]"
+      >
+        <div
+          v-if="loading"
+          class="flex h-full items-center justify-center gap-2 text-[12px] text-[var(--app-subtle)]"
+        >
           <UIcon name="i-lucide-loader-circle" class="spin-slow size-4" />
           正在读取目录…
         </div>
@@ -225,7 +259,11 @@ watch(tab, (v) => {
             </span>
             <span
               class="shrink-0 text-[11px] transition"
-              :class="e.isDir ? 'text-[var(--app-faint)] group-hover:text-[var(--app-muted)]' : 'text-[var(--app-accent)] opacity-0 group-hover:opacity-100'"
+              :class="
+                e.isDir
+                  ? 'text-[var(--app-faint)] group-hover:text-[var(--app-muted)]'
+                  : 'text-[var(--app-accent)] opacity-0 group-hover:opacity-100'
+              "
             >
               <UIcon v-if="adding === e.path" name="i-lucide-loader-circle" class="spin-slow size-3.5" />
               <template v-else>{{ e.isDir ? '' : '添加' }}</template>
@@ -234,7 +272,7 @@ watch(tab, (v) => {
         </template>
       </div>
       <p class="mt-2 text-[11px] leading-relaxed text-[var(--app-subtle)]">
-        目录内容来自服务器本地文件系统；点击 EPUB 即可加入书架，可连续添加多本。
+        点击 EPUB 即可添加，支持连续添加多本。
       </p>
     </div>
 
@@ -253,7 +291,8 @@ watch(tab, (v) => {
         <AppButton variant="primary" :loading="!!adding" @click="submitManual">添加</AppButton>
       </div>
       <p class="mt-2.5 text-[11px] leading-relaxed text-[var(--app-subtle)]">
-        支持绝对路径，也可用 <code class="rounded-[var(--radius-xs)] bg-[var(--c-hover)] px-1 py-0.5">~/</code> 表示用户主目录。
+        支持绝对路径，也可用
+        <code class="rounded-[var(--radius-xs)] bg-[var(--c-hover)] px-1 py-0.5">~/</code> 表示用户主目录。
         服务只保存路径与解析出的书籍信息，原文件保持不动。
       </p>
     </div>
@@ -264,13 +303,15 @@ watch(tab, (v) => {
       <div class="flex gap-2">
         <div class="input flex-1">
           <UIcon name="i-lucide-folder-search" class="size-3.5 shrink-0 text-[var(--app-subtle)]" />
-          <input v-model="scanDir" placeholder="/home/me/books" />
+          <input v-model="scanDir" placeholder="例如 D:\Books" @keyup.enter="runScan" />
         </div>
         <AppButton variant="primary" icon="i-lucide-scan-text" :loading="scanning" @click="runScan">
           开始扫描
         </AppButton>
       </div>
-      <div class="mt-3 flex items-center justify-between rounded-[var(--radius-md)] bg-[var(--app-surface-2)] px-3.5 py-2.5">
+      <div
+        class="mt-3 flex items-center justify-between rounded-[var(--radius-md)] bg-[var(--app-surface-2)] px-3.5 py-2.5"
+      >
         <div>
           <div class="text-[13px] text-[var(--app-ink-2)]">包含子目录</div>
           <div class="mt-0.5 text-[11px] text-[var(--app-subtle)]">递归查找最多 6 层子目录中的 EPUB</div>
@@ -278,6 +319,9 @@ watch(tab, (v) => {
         <AppSwitch v-model="recursive" label="包含子目录" />
       </div>
 
+      <p v-if="scanResult?.truncated" class="mt-3 text-xs text-amber-800">
+        本次仅处理前 2,000 本，请按子目录继续扫描。
+      </p>
       <div v-if="scanResult" class="mt-4 rounded-[var(--radius-md)] border border-[var(--app-line)] p-4">
         <div class="grid grid-cols-3 gap-3 text-center">
           <div>
@@ -297,11 +341,13 @@ watch(tab, (v) => {
           v-if="scanResult.failed.length"
           class="scroll-slim mt-3 max-h-24 space-y-1 overflow-y-auto border-t border-[var(--app-line)] pt-2"
         >
-          <li v-for="(f, i) in scanResult.failed" :key="i" class="text-[11px] text-[var(--c-danger)]">· {{ f }}</li>
+          <li v-for="(f, i) in scanResult.failed" :key="i" class="text-[11px] text-[var(--c-danger)]">
+            · {{ f }}
+          </li>
         </ul>
       </div>
       <p class="mt-3 text-[11px] leading-relaxed text-[var(--app-subtle)]">
-        扫描只登记路径，不会复制文件；已存在的书会按路径自动跳过。
+        每次最多扫描 2,000 本。已有图书按路径去重，原文件保持不变。
       </p>
     </div>
 

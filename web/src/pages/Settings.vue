@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { useToast } from '@nuxt/ui/composables/useToast'
+import { useToast } from '../lib/toast'
 import { api } from '../lib/api'
 import {
   exportSettingsJSON,
@@ -25,7 +25,7 @@ const sample = [
   { t: 'p', x: '他把灯芯剪短了些，光便收拢在桌面上，只照亮手边两三尺的地方。远处是模糊的，书架、椅背、墙上的旧画，都退进暗处，只剩轮廓。这样的时刻适合读书——安静、缓慢、不被任何事情催促。' },
   { t: 'p', x: '“你还在等谁吗？”她问。' },
   { t: 'quote', x: '“不等谁了。”他说，“只是想让这一页多停留一会儿。”' },
-  { t: 'p', x: '窗外的雨声密起来，落在瓦上，落在石阶上，落在多年以前的某个夜晚。他翻过下一頁，字迹在灯下显得格外清楚，仿佛这些话是专为此刻写下的。' },
+  { t: 'p', x: '窗外的雨声密起来，落在瓦上，落在石阶上，落在多年以前的某个夜晚。他翻过下一页，字迹在灯下显得格外清楚，仿佛这些话是专为此刻写下的。' },
 ]
 
 onMounted(async () => {
@@ -195,11 +195,11 @@ async function onImportFile(e: Event) {
           <div class="panel px-4 py-3.5">
             <div class="flex items-center gap-1.5 text-[12px] text-[var(--app-ink-2)]">
               <UIcon name="i-lucide-info" class="size-3.5 text-[var(--app-subtle)]" />
-              go-epub v{{ meta?.version || '1.0.0' }}
+              go-epub <span v-if="meta?.version">v{{ meta.version }}</span>
             </div>
             <p class="mt-1.5 text-[11px] leading-relaxed text-[var(--app-subtle)]">
-              单文件 Go 服务：内置前端、SQLite 书库、EPUB 流式解析。书籍文件保持原位，只登记路径；
-              阅读进度存入数据库，排版设置存于浏览器本地（可导出 / 导入）。
+              图书保留在原路径。阅读进度和书签保存在书库，排版设置保存在此浏览器，可导出或导入。
+              在阅读器中可为每本书单独切换排版模式。原书模式会把这里选择的字体作为备用字体。
             </p>
           </div>
         </div>

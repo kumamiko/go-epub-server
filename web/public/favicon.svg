@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="go-epub">
-  <rect width="32" height="32" rx="8" fill="#1b1a17"/>
+  <rect width="32" height="32" rx="8" fill="#1b5e52"/>
   <!-- 与顶部导航左侧标识同一个图形：深色圆角块 + lucide book-open。
        但比例按 favicon 的尺寸做了微调 —— 顶栏是 32 块里放 16px 图标（1:1 还原），
        直接照搬到 16px 的标签页会糊成一团灰块：书形只剩 6.7px、线宽 0.67px。

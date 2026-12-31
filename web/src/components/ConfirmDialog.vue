@@ -20,7 +20,7 @@ const emit = defineEmits<{ 'update:open': [boolean]; confirm: [] }>()
 <template>
   <AppModal :open="open" width="max-w-[430px]" @update:open="emit('update:open', $event)">
     <div class="sheet-head">
-      <h3 class="sheet-title">{{ title }}</h3>
+      <h3 id="sheet-title" class="sheet-title">{{ title }}</h3>
       <button
         type="button"
         class="ctl ctl-ghost ctl-sm ctl-square -mt-1 -mr-1"
@@ -37,11 +37,7 @@ const emit = defineEmits<{ 'update:open': [boolean]; confirm: [] }>()
     </div>
     <div class="sheet-foot">
       <AppButton variant="ghost" @click="emit('update:open', false)">{{ cancelText }}</AppButton>
-      <AppButton
-        :variant="danger ? 'danger' : 'primary'"
-        :loading="loading"
-        @click="emit('confirm')"
-      >
+      <AppButton :variant="danger ? 'danger' : 'primary'" :loading="loading" @click="emit('confirm')">
         {{ confirmText }}
       </AppButton>
     </div>

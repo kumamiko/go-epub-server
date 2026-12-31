@@ -2,118 +2,126 @@ package server
 
 import (
 	"archive/zip"
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"path"
 	"strings"
 	"time"
+
+	"go-epub/internal/epub"
 )
 
-// 单张资源上限：超过直接拒绝，避免畸形 EPUB 把内存吃穿
 const maxAssetSize = 24 << 20
 
-// assetMIME 常见资源类型；未命中时退回内容嗅探
 var assetMIME = map[string]string{
-	".jpg":   "image/jpeg",
-	".jpeg":  "image/jpeg",
-	".jpe":   "image/jpeg",
-	".png":   "image/png",
-	".gif":   "image/gif",
-	".webp":  "image/webp",
-	".avif":  "image/avif",
-	".bmp":   "image/bmp",
-	".svg":   "image/svg+xml",
-	".tif":   "image/tiff",
-	".tiff":  "image/tiff",
-	".woff":  "font/woff",
-	".woff2": "font/woff2",
-	".ttf":   "font/ttf",
-	".otf":   "font/otf",
-	".css":   "text/css; charset=utf-8",
+	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".jpe": "image/jpeg", ".png": "image/png",
+	".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".gif": "image/gif",
+	".svg": "image/svg+xml", ".tif": "image/tiff", ".tiff": "image/tiff",
+	".woff": "font/woff", ".woff2": "font/woff2", ".ttf": "font/ttf", ".otf": "font/otf",
 }
 
-// handleAsset 从 EPUB 压缩包里按需取出图片等资源。
-// 不做服务端缓存：图片体积大且浏览器已有 HTTP 缓存，缓存反而吃常驻内存。
+// 只让浏览器访问图像与字体。样式由原书解析器从压缩包读出并重写。
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	id, err := parseID(r, "id")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, 400, err.Error())
 		return
 	}
-	name := strings.TrimSpace(r.URL.Query().Get("path"))
-	if name == "" {
-		writeError(w, http.StatusBadRequest, "缺少 path 参数")
+	name := path.Clean(strings.TrimSpace(r.URL.Query().Get("path")))
+	if name == "." || name == ".." || strings.HasPrefix(name, "../") || strings.HasPrefix(name, "/") {
+		writeError(w, 400, "非法的资源路径")
 		return
 	}
-	// 归一化并挡住路径穿越（只可能命中压缩包内的条目）
-	name = strings.TrimPrefix(path.Clean("/"+name), "/")
-	if name == "" || name == "." || strings.HasPrefix(name, "..") {
-		writeError(w, http.StatusBadRequest, "非法的资源路径")
+	ct := assetMIME[strings.ToLower(path.Ext(name))]
+	if ct == "" {
+		writeError(w, 415, "不支持的资源格式")
 		return
 	}
-
-	b, err := s.store.Get(r.Context(), id)
+	b, err := s.store.Source(r.Context(), id)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "书籍不存在")
+		writeError(w, 404, "书籍不存在")
 		return
 	}
-
 	zr, err := zip.OpenReader(b.Path)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "EPUB 文件已不存在或无法读取")
+		writeError(w, 404, "无法打开 EPUB")
 		return
 	}
 	defer zr.Close()
-
-	f := findAsset(zr.File, name)
+	f := epub.Lookup(zr.File, name)
 	if f == nil {
-		writeError(w, http.StatusNotFound, "资源不存在: "+name)
+		writeError(w, 404, "资源不存在")
 		return
 	}
 	if f.UncompressedSize64 > maxAssetSize {
-		writeError(w, http.StatusRequestEntityTooLarge, "资源过大，已跳过")
+		writeError(w, 413, "资源超过 24 MiB")
 		return
 	}
-	rc, err := f.Open()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取资源失败")
-		return
+	h := w.Header()
+	h.Set("Content-Type", ct)
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Cache-Control", "private, max-age=604800")
+	h.Set("ETag", fmt.Sprintf(`"%x-%x-%x"`, f.CRC32, f.UncompressedSize64, b.MTime))
+	stream := &zipStream{f: f}
+	defer stream.Close()
+	// 多段范围退回整张，避免压缩数据被反复定位。
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		r = r.Clone(r.Context())
+		r.Header.Del("Range")
 	}
-	defer rc.Close()
-
-	// 解压到内存再交给 ServeContent，才能支持 Range / 304。
-	// 单张图片通常几百 KB，请求结束即可回收，不会常驻。
-	data, err := io.ReadAll(io.LimitReader(rc, maxAssetSize))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "读取资源失败")
-		return
-	}
-
-	ct := assetMIME[strings.ToLower(path.Ext(name))]
-	if ct == "" {
-		ct = http.DetectContentType(data)
-	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "private, max-age=604800")
-	// 内容变化（换书、同名文件）时 CRC 与大小会变，ETag 保证不会拿旧图
-	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x-%x"`, f.CRC32, f.UncompressedSize64, b.MTime))
-	http.ServeContent(w, r, path.Base(name), time.Unix(b.MTime, 0), bytes.NewReader(data))
+	http.ServeContent(w, r, path.Base(name), time.Unix(b.MTime, 0), stream)
 }
 
-// findAsset 在压缩包里找资源：先精确匹配，再退回大小写不敏感匹配
-// （Windows 上打包的 EPUB 常见 href 与实际文件名大小写不一致）
-func findAsset(files []*zip.File, name string) *zip.File {
-	lower := strings.ToLower(name)
-	var ci *zip.File
-	for _, f := range files {
-		if f.Name == name {
-			return f
+// ServeContent 先查询长度，再决定是否需要正文。延迟到第一次 Read 才打开解压流。
+type zipStream struct {
+	f   *zip.File
+	r   io.ReadCloser
+	pos int64
+}
+
+func (z *zipStream) Close() {
+	if z.r != nil {
+		_ = z.r.Close()
+		z.r = nil
+	}
+}
+func (z *zipStream) Seek(off int64, whence int) (int64, error) {
+	size := int64(z.f.UncompressedSize64)
+	switch whence {
+	case io.SeekStart:
+	case io.SeekCurrent:
+		off += z.pos
+	case io.SeekEnd:
+		off += size
+	default:
+		return 0, errors.New("无效的 whence")
+	}
+	if off < 0 || off > size {
+		return 0, errors.New("资源位置越界")
+	}
+	if off != z.pos {
+		z.Close()
+		z.pos = off
+	}
+	return off, nil
+}
+func (z *zipStream) Read(p []byte) (int, error) {
+	if z.r == nil {
+		r, err := z.f.Open()
+		if err != nil {
+			return 0, err
 		}
-		if ci == nil && strings.ToLower(f.Name) == lower {
-			ci = f
+		z.r = r
+		if z.pos > 0 {
+			if _, err := io.CopyN(io.Discard, r, z.pos); err != nil {
+				return 0, err
+			}
 		}
 	}
-	return ci
+	n, err := z.r.Read(p)
+	z.pos += int64(n)
+	return n, err
 }
